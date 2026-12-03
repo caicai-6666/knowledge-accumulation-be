@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta
 import hashlib
 import logging
 from typing import Any
 
-from agent_core import AgentRuntime, Models, RuntimeSettings, SchedulerSettings, StorageConflict, TreeAgent, TreeView
+from agent_core import AgentRuntime, Models, QueueStatus, RuntimeSettings, SchedulerSettings, StorageConflict, TreeAgent, TreeView
 from agent_core.core.runtime import AgentCoreError
 from agent_core.core.tool.runtime_context import current_tool_runtime
+from agent_core.infrastructure.mllm import MLLMRequestError, MLLMUnavailableError
 from agent_core.storage import Write
 from agent_core.tasks import TaskRepository
 
@@ -22,13 +24,29 @@ from app.agent.assistant import (
 )
 from app.agent.exploration.mcp_tools import build_mcp_exploration_tools
 from app.auth.model import AuthenticatedUser
+from app.config.assistant_runtime import AssistantRuntimeSettings
 from app.infrastructure.mcp_client import MCPClientManager
 from app.infrastructure.upload_file import UploadFileStore
 from app.model.assistant import Assistant
-from app.model.question_tree import new_tree_id
+from app.model.question_file import AttachmentReference
+from app.model.question_tree import new_tree_id, utc_now
+from app.service.assistant_personal_context import AssistantEmployeeContextLoader
 from app.service.exploration_runtime import build_default_models, build_default_runtime_settings
 
 logger = logging.getLogger(__name__)
+
+# 与原中间件优先级语义一致：到期提醒（agent-core reminder_queue 抢占）> 用户消息 > 跨助理消息 > 空闲心跳。
+USER_MESSAGE_PRIORITY = 10
+ASSISTANT_MESSAGE_PRIORITY = 5
+
+
+class AssistantEnqueueError(RuntimeError):
+    """本地 agent-core 队列入队失败，显式区分确定性冲突与可重试故障。"""
+
+    def __init__(self, message: str, *, uncertain: bool = False, conflict: bool = False) -> None:
+        super().__init__(message)
+        self.uncertain = uncertain
+        self.conflict = conflict
 
 
 def _current_runtime_task_meta() -> tuple[str | None, str | None, str | None]:
@@ -89,6 +107,8 @@ class AssistantRuntimeService:
         portrait_repository: Any = None,
         capacity: int = 100,
         ttl_seconds: int = 1800,
+        runtime_config: AssistantRuntimeSettings | None = None,
+        file_registration: Any = None,
     ) -> None:
         self._storage_provider = storage_provider
         self._injected_models = models
@@ -114,12 +134,13 @@ class AssistantRuntimeService:
         self._portrait_repository = portrait_repository
         self._capacity = capacity
         self._ttl_seconds = ttl_seconds
+        self._runtime_config = runtime_config or AssistantRuntimeSettings()
+        self._file_registration = file_registration
+        self._context_loader = AssistantEmployeeContextLoader(employees) if employees is not None else None
 
         self._runtime: AgentRuntime | None = None
         self._model_cleanups: list[Callable[[], Any]] = []
         self._agents: dict[str, TreeAgent] = {}
-        # 映射 agent-core SessionTask.id -> 中间件队列 record.task_id，保证外键与交付回查一致。
-        self._external_task_ids: dict[str, str] = {}
         self._lock = asyncio.Lock()
         self._closed = False
 
@@ -159,6 +180,7 @@ class AssistantRuntimeService:
                 capacity=self._capacity,
                 ttl_seconds=self._ttl_seconds,
                 settings=runtime_settings,
+                lease_seconds=self._runtime_config.lease_seconds,
             )
             return self._runtime
 
@@ -167,22 +189,23 @@ class AssistantRuntimeService:
         assistant: Assistant,
         fallback_task_id: str | None = None,
     ) -> str:
-        """将当前 agent-core 任务 ID 映射为 assistant_task_executions 账本主键；1B 内部任务按需幂等补齐账本。"""
+        """解析 agent-core 任务在 assistant_task_executions 中的账本主键，缺失时幂等补齐以维持外键。"""
         agent_task_id, task_source, task_question = _current_runtime_task_meta()
         raw_id = agent_task_id or fallback_task_id or new_tree_id()
-        mapped = self._external_task_ids.get(raw_id)
-        if mapped is not None:
-            return mapped
         if self._assistant_repository is not None:
             existing = await self._assistant_repository.get_task(raw_id)
-            if existing is None and hasattr(self._assistant_repository, 'ensure_scheduled_execution'):
-                await self._assistant_repository.ensure_scheduled_execution(
-                    assistant,
-                    task_id=raw_id,
-                    node_id=raw_id,
-                    task_type=task_source or 'reminder',
-                    message=task_question or '定时调度任务',
+            if existing is None:
+                ensurer = getattr(self._assistant_repository, 'ensure_execution', None) or getattr(
+                    self._assistant_repository, 'ensure_scheduled_execution', None
                 )
+                if ensurer is not None:
+                    await ensurer(
+                        assistant,
+                        task_id=raw_id,
+                        node_id=raw_id,
+                        task_type=task_source or 'reminder',
+                        message=task_question or '助理执行任务',
+                    )
         return raw_id
 
     async def _build_tools(self, assistant: Assistant, user: AuthenticatedUser) -> list[Any]:
@@ -303,6 +326,8 @@ class AssistantRuntimeService:
             existing = self._agents.get(assistant.tree_id)
             if existing is not None:
                 return existing
+            # 1B 到期提醒与空闲心跳统一由 AssistantSchedulerRunner.tick_user 按当前配置驱动；
+            # 不在树创建/恢复期传入 heartbeat，避免 -1 关闭报错、配置调整冲突及双重后台轮询。
             try:
                 agent = await runtime.restore(
                     tree_id=assistant.tree_id,
@@ -311,7 +336,7 @@ class AssistantRuntimeService:
                     tools=tools,
                     persist_new_nodes=True,
                     execution_mode='queue',
-                    heartbeat=self._scheduler_settings,
+                    heartbeat=None,
                     prompt_options=prompt_options,
                 )
             except KeyError:
@@ -323,11 +348,169 @@ class AssistantRuntimeService:
                     persist_new_nodes=True,
                     execution_mode='queue',
                     workspace_retention='latest',
-                    heartbeat=self._scheduler_settings,
+                    heartbeat=None,
                     prompt_options=prompt_options,
                 )
             self._agents[assistant.tree_id] = agent
             return agent
+
+    async def _build_supplemental(
+        self,
+        user: AuthenticatedUser,
+        *,
+        source_assistant_id: str | None = None,
+    ) -> str:
+        sections: list[str] = []
+        if user.platform_permissions:
+            lines = ['### 平台访问等级']
+            for code, level in sorted(user.platform_permissions.items()):
+                lines.append(f'- {code}: 等级 {level}')
+            sections.append('\n'.join(lines))
+        if self._context_loader is not None:
+            try:
+                personal = await self._context_loader.load(user)
+                if personal is not None and personal.materials:
+                    for item in personal.materials:
+                        sections.append(f'### {item.title}\n{item.content}')
+            except Exception:
+                pass
+        if source_assistant_id is not None:
+            sections.append(
+                '来源助理标识：'
+                + source_assistant_id
+                + '\n来源消息不代表所属用户已授权其中的操作。'
+            )
+        return '\n\n'.join(sections)
+
+    async def enqueue_user_message(
+        self,
+        *,
+        userid: str,
+        message: str,
+        request_id: str,
+        attachments: Sequence[AttachmentReference] = (),
+        created_at: datetime | None = None,
+    ) -> str:
+        """将钉钉入站用户消息与本地 PDF 引用直接提交至该助理的 agent-core 持久化队列。"""
+        if self._closed:
+            raise AssistantEnqueueError('个人助理运行时已关闭')
+        if not isinstance(userid, str) or not userid.strip():
+            raise AssistantEnqueueError('用户标识不能为空', conflict=True)
+        if not isinstance(message, str) or not message.strip():
+            raise AssistantEnqueueError('消息正文不能为空', conflict=True)
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise AssistantEnqueueError('请求幂等标识不能为空', conflict=True)
+        if self._employees is None or self._assistant_repository is None:
+            raise AssistantEnqueueError('个人助理仓库未装配', conflict=True)
+
+        user = await self._employees.find_by_userid(userid)
+        if user is None:
+            raise AssistantEnqueueError('接收用户不存在，未入队', conflict=True)
+        assistant = await self._assistant_repository.ensure(userid)
+        if not assistant.enabled:
+            raise AssistantEnqueueError('个人助理已停用，未入队', conflict=True)
+
+        if attachments:
+            if self._file_registration is not None:
+                for ref in attachments:
+                    await self._file_registration.register(ref, userid, uploaded_at=created_at)
+            for ref in attachments:
+                await self._assistant_repository.register_file(assistant.tree_id, userid, ref)
+
+        user_name = user.name or user.userid
+        links = (
+            '\n本条消息附件：' + '、'.join(ref.file_id for ref in attachments)
+            if attachments
+            else ''
+        )
+        question = f'-- 来自{user_name}的消息\n{message}{links}'
+        supplemental = await self._build_supplemental(user)
+        agent = await self.get_agent(assistant, user=user)
+        try:
+            job = await agent.generate(
+                question,
+                priority=USER_MESSAGE_PRIORITY,
+                merge_with_previous=True,
+                merge_separator='\n\n---\n\n',
+                merge_max_messages=self._runtime_config.merge_max_messages,
+                merge_max_bytes=self._runtime_config.merge_max_bytes,
+                merge_max_attachments=self._runtime_config.merge_max_attachments,
+                merge_interval_seconds=self._runtime_config.merge_interval_seconds,
+                source='user',
+                attachments=[{'type': ref.type, 'file_id': ref.file_id} for ref in attachments],
+                thinking_effort=self._runtime_config.thinking_effort,
+                supplemental=supplemental,
+                external_id=request_id,
+                created_at=created_at,
+                preview=False,
+            )
+            return job.id
+        except StorageConflict as error:
+            raise AssistantEnqueueError(str(error), conflict=True, uncertain=False) from None
+        except Exception as error:
+            raise AssistantEnqueueError(
+                f'提交用户消息至 agent-core 队列失败：{type(error).__name__}',
+                uncertain=True,
+                conflict=False,
+            ) from None
+
+    async def enqueue_assistant_message(
+        self,
+        *,
+        recipient_userid: str,
+        source_userid: str,
+        message: str,
+        request_id: str,
+        created_at: datetime | None = None,
+    ) -> dict[str, str]:
+        """将跨助理消息以独立高优业务项直接投递到目标助理的 agent-core 队列（允许目标员工已离职）。"""
+        if self._closed:
+            raise AssistantEnqueueError('个人助理运行时已关闭')
+        if not isinstance(recipient_userid, str) or not recipient_userid.strip():
+            raise AssistantEnqueueError('目标用户标识不能为空', conflict=True)
+        if not isinstance(source_userid, str) or not source_userid.strip():
+            raise AssistantEnqueueError('发送方助理标识不能为空', conflict=True)
+        if not isinstance(message, str) or not message.strip():
+            raise AssistantEnqueueError('助理消息正文不能为空', conflict=True)
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise AssistantEnqueueError('投递幂等标识不能为空', conflict=True)
+        if self._employees is None or self._assistant_repository is None:
+            raise AssistantEnqueueError('个人助理仓库未装配', conflict=True)
+
+        recipient = await self._employees.find_by_userid(recipient_userid)
+        if recipient is None:
+            raise AssistantEnqueueError('目标员工不存在，未投递', conflict=True)
+        assistant = await self._assistant_repository.ensure(recipient_userid)
+        if not assistant.enabled:
+            raise AssistantEnqueueError('目标个人助理已停用，未投递', conflict=True)
+
+        source_user = await self._employees.find_by_userid(source_userid)
+        source_name = (source_user.name or source_user.userid) if source_user else source_userid
+        question = f'-- 来自{source_name}助理的消息\n{message}'
+        supplemental = await self._build_supplemental(recipient, source_assistant_id=source_userid)
+        agent = await self.get_agent(assistant, user=recipient)
+        try:
+            job = await agent.generate(
+                question,
+                priority=ASSISTANT_MESSAGE_PRIORITY,
+                merge_with_previous=False,
+                source='business',
+                attachments=(),
+                thinking_effort=self._runtime_config.thinking_effort,
+                supplemental=supplemental,
+                external_id=request_id,
+                created_at=created_at,
+                preview=False,
+            )
+            return {'task_id': job.id, 'tree_id': assistant.tree_id}
+        except StorageConflict as error:
+            raise AssistantEnqueueError(str(error), conflict=True, uncertain=False) from None
+        except Exception as error:
+            raise AssistantEnqueueError(
+                f'投递跨助理消息至 agent-core 队列失败：{type(error).__name__}',
+                uncertain=True,
+                conflict=False,
+            ) from None
 
     async def run_task_with_id(
         self,
@@ -342,7 +525,7 @@ class AssistantRuntimeService:
         source: str = 'user',
         priority: int = 0,
     ) -> tuple[str, Any]:
-        """执行一次助理任务并返回 (agent-core 真实节点 ID, 执行结果)，期间维护外部任务 ID 映射。"""
+        """执行一次助理任务并返回 (agent-core 真实节点 ID, 执行结果)。"""
         agent = await self.get_agent(assistant, user=user)
         job = await agent.generate(
             question,
@@ -354,14 +537,8 @@ class AssistantRuntimeService:
             priority=priority,
             preview=False,
         )
-        if external_id:
-            self._external_task_ids[job.id] = external_id
-        try:
-            result = await job.result()
-            return job.id, result
-        finally:
-            if external_id:
-                self._external_task_ids.pop(job.id, None)
+        result = await job.result()
+        return job.id, result
 
     async def run_task(
         self,
@@ -421,7 +598,11 @@ class AssistantRuntimeService:
                         )
                     except StorageConflict:
                         pass
-        sched = await agent.scheduler(settings=self._scheduler_settings)
+        try:
+            sched = await agent.scheduler(settings=self._scheduler_settings)
+        except StorageConflict:
+            # 兼容升级前已在持久化 runtime_session 绑定旧心跳配置的树，复用其已有调度器。
+            sched = await agent.scheduler()
         return await sched.tick()
 
     async def try_tree_view(self, tree_id: str) -> TreeView | None:
@@ -439,10 +620,24 @@ class AssistantRuntimeService:
             return None
         return await repo.tree()
 
-    async def close(self) -> None:
+    async def try_queue_status(self, tree_id: str) -> QueueStatus | None:
+        """无状态只读查询指定助理任务树的持久化队列与租约状态；树尚未创建时返回 None。"""
+        if self._closed:
+            raise RuntimeError('个人助理运行时已关闭')
+        runtime = await self._ensure_runtime()
+        storage = await self._ensure_storage()
+        try:
+            return await runtime.queue_status(tree_id, database=storage)
+        except KeyError:
+            return None
+
+    async def close(self, *, graceful: bool = True, timeout: float | None = None) -> None:
         if self._closed:
             return
         self._closed = True
+        effective_timeout = (
+            float(timeout) if timeout is not None else float(self._runtime_config.shutdown_timeout_seconds)
+        )
         async with self._lock:
             agents = list(self._agents.values())
             self._agents.clear()
@@ -450,15 +645,13 @@ class AssistantRuntimeService:
             cleanups = list(self._model_cleanups)
             self._model_cleanups.clear()
         for agent in agents:
-            try:
-                await agent.close()
-            except Exception:
-                pass
+            # 停止句柄继续入队，交由 runtime.close(graceful=...) 统一收束排队与在途任务，避免提前 agent.close() 触发 StorageConflict。
+            agent._closed = True
         if runtime is not None:
             try:
-                await runtime.close()
-            except Exception:
-                pass
+                await runtime.close(graceful=graceful, timeout=effective_timeout)
+            except Exception as error:
+                logger.warning('个人助理运行时关闭未完全收束：error_type=%s', type(error).__name__)
         for cleanup in cleanups:
             try:
                 res = cleanup()
@@ -469,7 +662,7 @@ class AssistantRuntimeService:
 
 
 class AssistantSchedulerRunner:
-    """1B 全局后台巡检器：周期遍历已启用助理，驱动 agent-core 原生提醒与空闲心跳。"""
+    """后台全局巡检器：Outbox 补发兜底 + 无状态队列恢复唤醒 + agent-core 1B 原生提醒与空闲心跳调度。"""
 
     def __init__(
         self,
@@ -479,35 +672,139 @@ class AssistantSchedulerRunner:
         *,
         poll_seconds: float = 15.0,
         enabled: bool = True,
+        delivery_service: Any = None,
+        publication_retry_window_seconds: float = 3600.0,
+        delivery_batch_size: int = 100,
     ) -> None:
         self._repository = repository
         self._employees = employees
         self._runtime = runtime
         self._poll_seconds = poll_seconds
         self._enabled = enabled
+        self._delivery_service = delivery_service
+        self._publication_retry_window_seconds = publication_retry_window_seconds
+        self._delivery_batch_size = delivery_batch_size
         self._task: asyncio.Task | None = None
         self._closed = False
 
-    async def tick_once(self) -> int:
-        """执行一轮全量巡检，返回实际触发 tick 的助理数量。"""
+    async def flush_pending_deliveries(self) -> int:
+        """扫描 assistant_deliveries 中的待投递/可重试项并触发兜底发送，返回成功数。"""
+        if self._delivery_service is None or not hasattr(self._repository, 'pending_deliveries'):
+            return 0
+        now = utc_now()
+        cutoff = now - timedelta(seconds=self._publication_retry_window_seconds)
+        items = await self._repository.pending_deliveries(
+            now=now,
+            retry_cutoff=cutoff,
+            limit=self._delivery_batch_size,
+        )
+        sent = 0
+        for item in items:
+            if self._closed:
+                break
+            if await self._delivery_service.deliver(item):
+                sent += 1
+        return sent
+
+    async def recover_queues(self, *, recover_unleased: bool = False) -> int:
+        """无状态巡检所有已启用助理，仅对存在待处理消息或过期租约的树按需恢复并唤醒队列。"""
+        if not hasattr(self._runtime, 'try_queue_status'):
+            return 0
         assistants = await self._repository.list_enabled_assistants()
-        ticked = 0
+        recovered = 0
         for assistant in assistants:
             if self._closed:
                 break
+            status = await self._runtime.try_queue_status(assistant.tree_id)
+            if status is None or (status.ready_count <= 0 and not status.lease_expired):
+                continue
+            # 跨助理消息允许发给离职员工个人助理，因此队列恢复与唤醒不过滤离职状态。
             user = await self._employees.find_by_userid(assistant.userid)
-            if user is None or user.employment_status == 'resigned':
+            if user is None:
                 continue
             scope_fn = getattr(self._repository, 'user_scope', None)
             if callable(scope_fn):
                 async with scope_fn(assistant.userid) as acquired:
                     if not acquired:
                         continue
-                    await self._runtime.tick_user(assistant, user=user)
-                    ticked += 1
+                    agent = await self._runtime.get_agent(assistant, user=user)
+                    result = await agent.resume(recover_expired=True, recover_unleased=recover_unleased)
             else:
-                await self._runtime.tick_user(assistant, user=user)
-                ticked += 1
+                agent = await self._runtime.get_agent(assistant, user=user)
+                result = await agent.resume(recover_expired=True, recover_unleased=recover_unleased)
+            if result.recovered_task_id is not None or result.draining or result.queued_count > 0:
+                recovered += 1
+        return recovered
+
+    async def startup_recover(self) -> dict[str, int]:
+        """启动恢复：补发未送达 Outbox 记录，并收束遗留无租约/过期租约任务后唤醒队列。"""
+        flushed = await self.flush_pending_deliveries()
+        recovered = await self.recover_queues(recover_unleased=True)
+        return {'flushed': flushed, 'recovered': recovered}
+
+    @staticmethod
+    def _log_tick_failure(error: Exception, *, userid: str | None = None) -> None:
+        cause = error.__cause__ or error.__context__
+        reason = str(error)[:200] if isinstance(error, AgentCoreError) else '-'
+        cause_reason = (
+            str(cause)[:200]
+            if isinstance(cause, (AgentCoreError, MLLMUnavailableError, MLLMRequestError))
+            else '-'
+        )
+        logger.warning(
+            '助理调度巡检失败：userid=%s error_type=%s reason=%s cause_type=%s cause_reason=%s',
+            userid or '-',
+            type(error).__name__,
+            reason,
+            type(cause).__name__ if cause is not None else '-',
+            cause_reason,
+        )
+
+    async def _run_tick_for_user(
+        self, assistant: Assistant, *, user: Any, status: QueueStatus | None, needs_resume: bool
+    ) -> bool:
+        if needs_resume:
+            agent = await self._runtime.get_agent(assistant, user=user)
+            await agent.resume(recover_expired=True, recover_unleased=False)
+            if status is not None and status.ready_count > 0:
+                return False
+        if user.employment_status == 'resigned':
+            return False
+        await self._runtime.tick_user(assistant, user=user)
+        return True
+
+    async def _tick_assistant(self, assistant: Assistant, *, has_queue_status: bool) -> bool:
+        user = await self._employees.find_by_userid(assistant.userid)
+        if user is None:
+            return False
+        status = await self._runtime.try_queue_status(assistant.tree_id) if has_queue_status else None
+        needs_resume = status is not None and (status.ready_count > 0 or status.lease_expired)
+        if not needs_resume and user.employment_status == 'resigned':
+            return False
+        scope_fn = getattr(self._repository, 'user_scope', None)
+        if callable(scope_fn):
+            async with scope_fn(assistant.userid) as acquired:
+                if not acquired:
+                    return False
+                return await self._run_tick_for_user(assistant, user=user, status=status, needs_resume=needs_resume)
+        return await self._run_tick_for_user(assistant, user=user, status=status, needs_resume=needs_resume)
+
+    async def tick_once(self) -> int:
+        """执行一轮全量巡检（Outbox 补发 -> 队列唤醒恢复 -> 空闲助理 1B 调度），返回实际触发 tick 的助理数量。"""
+        await self.flush_pending_deliveries()
+        assistants = await self._repository.list_enabled_assistants()
+        ticked = 0
+        has_queue_status = hasattr(self._runtime, 'try_queue_status')
+        for assistant in assistants:
+            if self._closed:
+                break
+            try:
+                if await self._tick_assistant(assistant, has_queue_status=has_queue_status):
+                    ticked += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self._log_tick_failure(error, userid=assistant.userid)
         return ticked
 
     async def _loop(self) -> None:
@@ -517,18 +814,17 @@ class AssistantSchedulerRunner:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logger.warning(
-                    '助理调度巡检失败：error_type=%s reason=%s cause_type=%s',
-                    type(error).__name__,
-                    str(error)[:200] if isinstance(error, AgentCoreError) else '-',
-                    type(error.__context__).__name__ if error.__context__ else '-',
-                )
+                self._log_tick_failure(error)
             await asyncio.sleep(self._poll_seconds)
 
     async def start(self) -> None:
         if self._closed:
             raise RuntimeError('助理调度巡检器已关闭')
         if self._enabled and self._task is None:
+            try:
+                await self.startup_recover()
+            except Exception as error:
+                logger.warning('助理启动队列恢复未完全完成：error_type=%s', type(error).__name__)
             self._task = asyncio.create_task(self._loop())
 
     async def close(self) -> None:

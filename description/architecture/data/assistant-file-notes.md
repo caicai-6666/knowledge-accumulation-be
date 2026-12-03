@@ -21,7 +21,7 @@
 由 `UploadedFileRepository`（`app/repository/uploaded_file.py`）基于 `MySQLRepositoryBase` 维护：
 
 - 核心字段：`id`（36 位 UUID 主键）、`owner_userid`、`type`（`images` / `audio` / `video`）、`visibility`（默认 `private`，可由所属用户助理改为 `public`）、`uploaded_at`、`updated_at`。
-- 幂等登记：`AssistantConsumer` 在消费队列附件并落盘至 `UploadFileStore` 后，通过 `UploadedFileRegistrationService.register` 按原消息接收时间登记；重复登记不覆盖已有 `visibility` 或 `uploaded_at`。
+- 幂等登记：`AssistantRuntimeService.enqueue_user_message` 将入站转码并落盘至 `UploadFileStore` 的 PDF 附件直接提交给本地队列前，通过 `UploadedFileRegistrationService.register` 按原消息接收时间登记；重复登记不覆盖已有 `visibility` 或 `uploaded_at`。
 - 权限隔离：`get_owned` 与 `set_visibility` 严格校验 `owner_userid`，拒绝跨用户查询或修改。
 
 ### 2.2 `assistant_file_notes`

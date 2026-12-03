@@ -19,7 +19,7 @@ RUN python -m pip install --no-cache-dir -r requirement.txt \
 # 命名卷首次挂载继承目录权限；真实头像和附件由运行时写入。
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid app --no-create-home app \
-    && mkdir -p /workspace/data/user/avatar /workspace/data/user/upload-file \
+    && mkdir -p /workspace/data/user/avatar /workspace/data/user/upload-file /workspace/data/feedback/files \
     && chown -R app:app /workspace/data
 
 COPY --chown=app:app app ./app

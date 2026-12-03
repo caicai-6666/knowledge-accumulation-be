@@ -8,6 +8,7 @@
 | --- | --- | --- |
 | [读取头像](#读取头像) | `GET` | `/knowledge-accumulation/api/resource/avatar/{filename}` |
 | [读取任务附件](#读取任务附件) | `GET` | `/knowledge-accumulation/api/resource/attachment/{tree_id}/{file_id}` |
+| [读取用户反馈截图](#读取用户反馈截图) | `GET` | `/knowledge-accumulation/api/resource/feedbacks/{feedback_id}/files/{file_id}` |
 
 ---
 
@@ -144,3 +145,37 @@ curl 'http://127.0.0.1:24000/knowledge-accumulation/api/resource/attachment/aaaa
 [资源路由](../../app/router/resource.py)直接通过 `ExplorationTreeRepository`（`get_tree` + `has_file`）在读取前后双次核实本人探索树内的附件登记，并使用 `UploadFileStore` 安全读取 PDF 字节；不从客户端路径直接读取磁盘，不构造模型客户端。整条读取链路限时 15 秒，单文件沿用 Store 上限（默认 50 MiB）；根目录与各级路径拒绝符号链接，不创建缺失目录。
 
 授权、存储、删除协调和配置说明见[用户附件引用与文件定位](../architecture/data/question-file.md)。本接口无新增环境变量，不修改实际 `.env` 或真实文件。
+
+
+---
+
+## 读取用户反馈截图
+
+`GET /knowledge-accumulation/api/resource/feedbacks/{feedback_id}/files/{file_id}`，按本人本地反馈附件登记读取用户提交反馈时留存的截图原始字节，并校验 SHA-256 完整性。
+
+### 认证方式
+
+必填 `Authorization: Bearer <access_token>`，复用 `AuthenticatedUserDependency` 解析当前用户；仅允许反馈发起人本人读取。其他用户的反馈或不存在的截图统一返回 `404`。
+
+### 请求参数
+
+| 位置 | 参数 | 类型 | 必填 | 约束 |
+| --- | --- | --- | --- | --- |
+| path | `feedback_id` | string | 是 | 反馈唯一编号，1~128 字符，非纯空白。 |
+| path | `file_id` | string | 是 | 截图文件标识，1~128 字符，仅允许字母、数字、下划线与连字符。 |
+
+无 query、无请求体；多余参数返回 `422`。
+
+### 成功响应
+
+`200`，响应头包含 `Content-Type`（`image/png`、`image/jpeg` 或 `image/webp`）、`Cache-Control: private, no-store`、`X-Content-Type-Options: nosniff` 与 `Content-Disposition: inline; filename*=UTF-8''<file_id>.<ext>`。
+
+### 错误响应
+
+| 状态码 | 条件 |
+| --- | --- |
+| `401` | 用户 token 无效或中央登录已失效。 |
+| `404` | 反馈或截图不存在，或不属于当前用户。 |
+| `409` | 本地截图副本缺失、符号链接拦截或 SHA-256 / 字节数校验失败。 |
+| `422` | 路径参数或额外请求参数不合法。 |
+| `503` | 用户反馈服务或认证依赖暂不可用。 |

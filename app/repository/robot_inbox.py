@@ -114,9 +114,23 @@ class RobotInboxRepository:
                                  (*[values[key] for key in changes],request_id))
             return record
 
+    async def find_published_message(self, userid: str, request_id: str):
+        """按所属用户与钉钉 request_id 查询已发布消息正文及本地 PDF 附件引用，供引用回复直接复用。"""
+        async with self.trees._transaction() as cursor:
+            await cursor.execute(
+                "SELECT * FROM assistant_robot_inbox WHERE request_id=%s AND userid=%s AND status='published'",
+                (request_id, userid),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return None
+            record = _record(row)
+            return record.message, tuple(item.reference for item in record.files)
+
     async def pending(self,*,now,retry_cutoff,limit):
         async with self.trees._transaction() as cursor:
             # 先筛掉被本用户前序阻塞的记录，再 LIMIT；避免一个用户占满扫描批次。
+            # 已发布（published）消息的本地附件需保留供助理查看与引用回复，仅清理已拒收（rejected）消息的临时文件。
             await cursor.execute(
                 "SELECT candidate.request_id FROM assistant_robot_inbox AS candidate "
                 "WHERE candidate.next_attempt_at<=%s AND ("
@@ -126,7 +140,7 @@ class RobotInboxRepository:
                 "WHERE earlier.userid=candidate.userid AND earlier.arrival_sequence<candidate.arrival_sequence "
                 "AND earlier.status IN ('received','publish_pending','publish_unknown','publish_blocked'))) "
                 "OR candidate.status='reply_pending' "
-                "OR (candidate.status IN ('published','rejected') AND JSON_LENGTH(candidate.files)>0)) "
+                "OR (candidate.status='rejected' AND JSON_LENGTH(candidate.files)>0)) "
                 "ORDER BY candidate.arrival_sequence LIMIT %s",
                 (_date(now), _date(retry_cutoff), limit))
             return [r['request_id'] for r in await cursor.fetchall()]

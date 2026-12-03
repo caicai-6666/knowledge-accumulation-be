@@ -30,6 +30,8 @@
 !/data/user/avatar/.gitkeep
 !/data/user/upload-file/
 !/data/user/upload-file/.gitkeep
+!/data/feedback/
+!/data/feedback/.gitkeep
 !/tests/
 !/tests/fixtures/
 !/tests/fixtures/.gitkeep

@@ -21,6 +21,12 @@
 | [订阅并激活探索任务](exploration.md#订阅并激活探索任务) | `GET` | `/knowledge-accumulation/api/exploration/trees/{tree_id}/turns/{turn_id}/events` |
 | [获取探索任务快照](exploration.md#获取探索任务快照) | `GET` | `/knowledge-accumulation/api/exploration/trees/{tree_id}/turns/{turn_id}` |
 | [停止探索任务](exploration.md#停止探索任务) | `POST` | `/knowledge-accumulation/api/exploration/trees/{tree_id}/turns/{turn_id}/cancel` |
+| [查询反馈通道状态](feedback.md#查询反馈通道状态) | `GET` | `/knowledge-accumulation/api/feedbacks/channel-status` |
+| [发起用户反馈](feedback.md#发起用户反馈) | `POST` | `/knowledge-accumulation/api/feedbacks` |
+| [获取本人反馈列表](feedback.md#获取本人反馈列表) | `GET` | `/knowledge-accumulation/api/feedbacks` |
+| [获取本人单条反馈详情](feedback.md#获取本人单条反馈详情) | `GET` | `/knowledge-accumulation/api/feedbacks/{feedback_id}` |
+| [标记反馈结果已读](feedback.md#标记反馈结果已读) | `POST` | `/knowledge-accumulation/api/feedbacks/{feedback_id}/read` |
+| [读取用户反馈截图](resource.md#读取用户反馈截图) | `GET` | `/knowledge-accumulation/api/resource/feedbacks/{feedback_id}/files/{file_id}` |
 
 各接口字段、错误及示例见上表对应专题，运行配置与会话设计见[登录与会话管理](../architecture/system/user-auth.md)。
 

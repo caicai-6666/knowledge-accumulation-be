@@ -20,7 +20,7 @@
 
 已准备服务端开发模拟身份、钉钉 HTTP 适配、人员异步仓库和头像存储。知识后端负责用户全表注册和显式登录，生成随机用户 token，经中央成功绑定后返回；普通验证只查询已有中央登录。用户 update、权限与 SQL 管理员关系编辑、管理员增量维护保留在 registry；知识后端另承担启动管理员全表镜像，复用用户注册协调器启动自动发布，无独立启停开关。下游直接查询中间件用户 token，不再依赖知识后端 verify。
 
-对外业务前缀为 `/knowledge-accumulation/api`，registry 继续使用 `/knowledge-accumulation/registry/api`。身份与平台相关接口包括 `auth/login`、`auth/me`、`resource/avatar/{filename}`、`resource/attachment/{tree_id}/{file_id}`、`employee/avatar/fill` 和 `platform/list`。
+对外业务前缀为 `/knowledge-accumulation/api`，registry 继续使用 `/knowledge-accumulation/registry/api`。身份、平台与用户反馈相关接口包括 `auth/login`、`auth/me`、`resource/avatar/{filename}`、`resource/attachment/{tree_id}/{file_id}`、`resource/feedbacks/{feedback_id}/files/{file_id}`、`employee/avatar/fill`、`platform/list` 及 `/feedbacks/*`（见[用户需求反馈 API](api/feedback.md)）。
 
 ### 智能体问答服务
 
@@ -32,7 +32,7 @@
 智能体底层能力统一由独立库 `agent-core`（见[独立 Agent Core 库接入](capability/application/agent-core-library.md)）和外部[MCP 工具服务](capability/infrastructure/mcp-server.md)提供：
 
 - **探索模式（Exploration）**：基于 `agent_core.AgentRuntime` 与 `TreeAgent(execution_mode='interruptible', workspace_retention='per_node')`，由[探索树与 agent-core 存储契约](architecture/data/question-tree.md)维护 `exploration_trees`（含真实主干末尾 `main_leaf_id`）与 `exploration_tree_files`；支持[探索问答树 API](api/exploration.md)全部 9 个端点（建树、列表、改名、全量打开、删树，以及先注册再由 SSE 订阅激活的[探索任务与 SSE 执行](architecture/workflow/question-answering/exploration-session.md)、历史节点持久化 `branch` 分叉、取消与改向）。附件经 MCP `file_conversion` 统一转 PDF 并写入 `UploadFileStore`（见[用户附件引用与文件定位](architecture/data/question-file.md)）。
-- **个人助理（Assistant）**：基于 `agent_core.AgentRuntime` 与 `TreeAgent(execution_mode='queue', workspace_retention='latest')`，保留中间件队列消费（`GET_LOCK` 跨实例用户锁、租约与确认，见[助理消费、运行时与可靠交付](capability/application/assistant-consumption.md)）、[钉钉单聊机器人接入](capability/infrastructure/dingtalk-robot.md)与[钉钉消息入站与附件转换](capability/application/assistant-inbound.md)（附件经 MCP `file_conversion` 转 PDF）。采用 **1B 方案**使用 `agent-core` 内置[定时提醒](capability/application/assistant-reminders.md)与[空闲心跳及原生裁剪](capability/application/assistant-heartbeat.md)，采用 **2A 方案**保留 BE 独立[上传文件元信息与个人备忘](architecture/data/assistant-file-notes.md)，保留[私有画像](architecture/workflow/question-answering/assistant-personal-context.md)、[钉钉日程集查询](capability/application/assistant-calendar.md)、[文件内容告知检查](architecture/workflow/question-answering/file-disclosure.md)及[助理最终正文转换](architecture/workflow/question-answering/assistant-message-rendering.md)。
+- **个人助理（Assistant）**：基于 `agent_core.AgentRuntime` 与 `TreeAgent(execution_mode='queue', workspace_retention='latest')`，直接采用 `agent-core` 原生持久化队列按 `userid` 隔离消费用户短消息与跨助理消息（含 `\n\n---\n\n` 合并、优先级、租约与崩溃恢复、优雅停机，见[助理消费、运行时与可靠交付](capability/application/assistant-consumption.md)与[助理消息队列接入](capability/infrastructure/assistant-queue.md)），配合[钉钉单聊机器人接入](capability/infrastructure/dingtalk-robot.md)与[钉钉消息入站与附件转换](capability/application/assistant-inbound.md)（附件经 MCP `file_conversion` 转 PDF）。采用 **1B 方案**使用 `agent-core` 内置[定时提醒](capability/application/assistant-reminders.md)与[空闲心跳及原生裁剪](capability/application/assistant-heartbeat.md)，采用 **2A 方案**保留 BE 独立[上传文件元信息与个人备忘](architecture/data/assistant-file-notes.md)，保留[私有画像](architecture/workflow/question-answering/assistant-personal-context.md)、[钉钉日程集查询](capability/application/assistant-calendar.md)、[文件内容告知检查](architecture/workflow/question-answering/file-disclosure.md)及[助理最终正文转换](architecture/workflow/question-answering/assistant-message-rendering.md)。
 - **共享工具与模型**：复用[vLLM 模型配置与异步客户端](capability/infrastructure/vllm-models.md)、[注册中心文件查询](architecture/workflow/question-answering/file-retrieval.md)、[双源 PDF 文件查看](architecture/workflow/question-answering/registry-file-reading.md)、[子管理平台查看](architecture/workflow/question-answering/sub-management-platform.md)、[跨平台广播与续聊](architecture/workflow/question-answering/platform-a2a.md)及 7 个 MCP 外部工具。
 
 ---
@@ -44,7 +44,7 @@
 | 前端 `knowledge-accumulation-fe` | 提供面向用户的页面和交互，调用本项目服务。 |
 | 本项目 `knowledge-accumulation-be` | 提供身份接入、用户问答数据管理及跨组件服务协调。 |
 | 钉钉 | 提供生产环境所依托的用户管理和身份能力。 |
-| 中间件 `middleware-service` | 管理平台白名单、用户会话与助理任务队列，本项目以 `knowledge-accumulation` 身份登录并维持心跳。 |
+| 中间件 `middleware-service` | 管理平台白名单、用户会话与跨平台 A2A 队列，本项目以 `knowledge-accumulation` 身份登录并维持心跳。 |
 | 外部 MCP 服务 `knowledge-accumulation-mcp-server` | 提供时间/日期、网页搜索/读取、外部专家问答及 `file_conversion`（文档/图片转 PDF）。 |
 | 企业知识沉淀其他组件 | 按约定接口提供注册中心文件检索、远程 PDF 读取与跨平台 A2A 协作。 |
 
@@ -89,6 +89,6 @@
 | --- | --- |
 | 部署必需文件 | `app/**/*.py`、`requirement.txt`、`.env.example`、`Dockerfile` 和 `.dockerignore`。 |
 | 描述与维护规范 | `README.md`、`description/**/*.md`、`AGENTS.md` 和 `.gitignore`。 |
-| 必要目录层级 | 通过 `.gitkeep` 保留 `data/user/avatar/`、`data/user/upload-file/`、`tests/fixtures/`、`tests/tmp/` 和 `experiment/`。 |
+| 必要目录层级 | 通过 `.gitkeep` 保留 `data/user/avatar/`、`data/user/upload-file/`、`data/feedback/`、`tests/fixtures/`、`tests/tmp/` 和 `experiment/`。 |
 
 真实 `.env`、用户数据、测试代码及样本、实验脚本及产物、IDE 配置和缓存均不纳入追踪；实际运行配置和数据由部署环境独立提供，应用启动不自动执行数据库迁移。

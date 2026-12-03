@@ -6,7 +6,7 @@
 
 ## 1. 员工背景注入
 
-- `AssistantConsumer` 在执行队列任务前，通过 `AssistantEmployeeContextLoader`（`app/service/assistant_personal_context.py`）加载所属员工的可信档案（在职状态、部门、管理平台等），与平台访问等级及跨助理来源说明一并拼入 `supplemental` 注入 `TreeAgent.generate`。
+- `AssistantRuntimeService`（`enqueue_user_message` / `enqueue_assistant_message`）在向 `TreeAgent.generate` 提交队列任务前，通过 `AssistantEmployeeContextLoader`（`app/service/assistant_personal_context.py`）加载所属员工的可信档案（在职状态、部门、管理平台等），与平台访问等级及跨助理来源说明一并拼入 `supplemental`（相同片段在多条用户消息合并时自动去重）。
 - 探索模式不注入个人档案或私有画像，保持与个人助理的上下文隔离。
 
 ---

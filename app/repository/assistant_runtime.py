@@ -6,10 +6,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import NAMESPACE_URL, uuid5
 
-from pydantic import SecretStr
-
-from app.model.assistant import Assistant, AssistantDelivery, AssistantTaskExecution, QueueTaskSnapshot, TaskFileBinding
-from app.model.assistant_queue import AssistantDeliveryLease
+from app.model.assistant import (
+    Assistant,
+    AssistantDelivery,
+    AssistantTaskExecution,
+    QueueTaskSnapshot,
+    QueueUserMessage,
+    TaskFileBinding,
+)
 from app.model.question_file import AttachmentReference
 from app.model.question_tree import new_tree_id, utc_now
 from app.repository.assistant_portrait import AssistantPortraitRepository
@@ -23,7 +27,6 @@ def task_node_id(task_id: str) -> str:
 @dataclass(frozen=True)
 class StoredAssistantTask:
     record: AssistantTaskExecution
-    lease: AssistantDeliveryLease | None
 
 
 def _task(row) -> StoredAssistantTask:
@@ -31,21 +34,12 @@ def _task(row) -> StoredAssistantTask:
         key: item.replace(tzinfo=timezone.utc) if isinstance(item, datetime) else item
         for key, item in row.items()
     }
-    token = value.pop('delivery_token')
-    expiry = value.pop('lease_expires_at')
+    value.pop('delivery_token', None)
+    value.pop('lease_expires_at', None)
     value['input_payload'] = _decode(value['input_payload'])
     value['file_bindings'] = _decode(value['file_bindings'])
     record = _row(AssistantTaskExecution, value)
-    lease = (
-        None
-        if token is None
-        else AssistantDeliveryLease(
-            task=record.input_payload,
-            delivery_token=SecretStr(token),
-            lease_expires_at=expiry.replace(tzinfo=record.received_at.tzinfo),
-        )
-    )
-    return StoredAssistantTask(record, lease)
+    return StoredAssistantTask(record)
 
 
 def _delivery(row) -> AssistantDelivery:
@@ -121,8 +115,15 @@ class MySQLAssistantRepository:
         async with self.database._transaction() as cursor:
             await cursor.execute('SELECT enabled FROM assistants WHERE userid=%s', (userid,))
             row = await cursor.fetchone()
-            # 尚未创建绑定的真实员工可接收，消费者随后会创建其唯一助理。
+            # 尚未创建绑定的真实员工可接收，入队时自动创建其唯一助理。
             return row is None or bool(row['enabled'])
+
+    async def find_tree_id(self, userid: str) -> str | None:
+        """只读查询员工关联助理的 tree_id；不存在时返回 None，不隐式创建。"""
+        async with self.database._transaction() as cursor:
+            await cursor.execute('SELECT tree_id FROM assistants WHERE userid=%s', (userid,))
+            row = await cursor.fetchone()
+            return row['tree_id'] if row else None
 
     async def register_file(
         self,
@@ -200,7 +201,7 @@ class MySQLAssistantRepository:
             row = await cursor.fetchone()
             return _task(row) if row else None
 
-    async def ensure_scheduled_execution(
+    async def ensure_execution(
         self,
         assistant: Assistant,
         *,
@@ -208,8 +209,22 @@ class MySQLAssistantRepository:
         node_id: str,
         task_type: str,
         message: str,
+        source_assistant_id: str | None = None,
     ) -> AssistantTaskExecution:
-        """为 1B 内部定时提醒/心跳幂等补齐已终态确认的执行账本，满足 assistant_deliveries 外键且不占活跃锁或 awaiting_ack。"""
+        """为 agent-core 任务幂等补齐已终态确认的执行账本，满足 assistant_deliveries 外键且不占活跃锁。"""
+        source_map = {
+            'user': 'user_message',
+            'user_message': 'user_message',
+            'business': 'assistant_message',
+            'assistant_message': 'assistant_message',
+            'reminder': 'reminder',
+            'heartbeat': 'heartbeat',
+        }
+        effective_type = source_map.get(task_type, 'reminder')
+        effective_message = (message or '').strip() or '助理执行任务'
+        effective_source_assistant = (
+            (source_assistant_id or 'local-assistant') if effective_type == 'assistant_message' else None
+        )
         async with self.database._transaction() as cursor:
             await cursor.execute(
                 'SELECT * FROM assistant_task_executions WHERE task_id=%s FOR UPDATE',
@@ -218,17 +233,31 @@ class MySQLAssistantRepository:
             row = await cursor.fetchone()
             if row:
                 return _task(row).record
-            effective_type = task_type if task_type in ('reminder', 'heartbeat') else 'reminder'
-            effective_message = (message or '').strip() or '定时调度任务'
             now = utc_now()
+            user_messages = (
+                (
+                    QueueUserMessage(
+                        message_id=task_id,
+                        message=effective_message,
+                        source_platform_code='knowledge-accumulation',
+                        request_id=task_id,
+                        created_at=now,
+                    ),
+                )
+                if effective_type == 'user_message'
+                else ()
+            )
             snapshot = QueueTaskSnapshot(
                 task_id=task_id,
                 userid=assistant.userid,
                 task_type=effective_type,
                 message=effective_message,
                 source_platform_code='knowledge-accumulation',
+                source_assistant_id=effective_source_assistant,
+                request_id=task_id if effective_type == 'user_message' else None,
                 created_at=now,
                 sequence='1',
+                user_messages=user_messages,
             )
             record = AssistantTaskExecution(
                 task_id=task_id,
@@ -263,46 +292,25 @@ class MySQLAssistantRepository:
             )
             return record
 
-    async def receive(self, assistant: Assistant, lease: AssistantDeliveryLease) -> StoredAssistantTask:
-        if assistant.userid != lease.task.userid:
-            raise ValueError('领取任务不属于当前助理')
-        async with self.database._transaction() as cursor:
-            await cursor.execute(
-                'SELECT * FROM assistant_task_executions WHERE task_id=%s FOR UPDATE',
-                (lease.task.task_id,),
-            )
-            row = await cursor.fetchone()
-            if row:
-                stored = _task(row)
-                if stored.record.input_payload != lease.task or stored.record.tree_id != assistant.tree_id:
-                    raise ValueError('重复领取对应不同的冻结任务或助理树')
-            else:
-                now = utc_now()
-                await cursor.execute(
-                    'INSERT INTO assistant_task_executions '
-                    '(task_id,userid,tree_id,task_type,input_payload,file_bindings,processing_status,received_at,updated_at) '
-                    "VALUES(%s,%s,%s,%s,%s,'[]','received',%s,%s)",
-                    (
-                        lease.task.task_id,
-                        assistant.userid,
-                        assistant.tree_id,
-                        lease.task.task_type,
-                        _dump(lease.task.model_dump(mode='json')),
-                        _date(now),
-                        _date(now),
-                    ),
-                )
-            await cursor.execute(
-                'UPDATE assistant_task_executions SET delivery_token=%s,lease_expires_at=%s WHERE task_id=%s',
-                (
-                    lease.delivery_token.get_secret_value(),
-                    _date(lease.lease_expires_at),
-                    lease.task.task_id,
-                ),
-            )
-        stored = await self.get_task(lease.task.task_id)
-        assert stored is not None
-        return stored
+    async def ensure_scheduled_execution(
+        self,
+        assistant: Assistant,
+        *,
+        task_id: str,
+        node_id: str,
+        task_type: str,
+        message: str,
+        source_assistant_id: str | None = None,
+    ) -> AssistantTaskExecution:
+        """兼容入口：委托 `ensure_execution` 幂等补齐助理任务执行账本。"""
+        return await self.ensure_execution(
+            assistant,
+            task_id=task_id,
+            node_id=node_id,
+            task_type=task_type,
+            message=message,
+            source_assistant_id=source_assistant_id,
+        )
 
     async def _save(self, cursor, record: AssistantTaskExecution) -> None:
         record = AssistantTaskExecution.model_validate(record.model_dump())
@@ -451,29 +459,22 @@ class MySQLAssistantRepository:
                     (_date(now), item.id),
                 )
 
-    async def awaiting_ack(self, userid: str) -> list[StoredAssistantTask]:
+    async def pending_deliveries(
+        self,
+        *,
+        now: datetime,
+        retry_cutoff: datetime,
+        limit: int = 100,
+    ) -> list[AssistantDelivery]:
+        """扫描待投递或可重试的 Outbox 记录，供重启恢复及后台巡检补发。"""
         async with self.database._transaction() as cursor:
             await cursor.execute(
-                "SELECT * FROM assistant_task_executions WHERE userid=%s AND processing_status IN ('completed','failed') "
-                'AND acknowledged_at IS NULL ORDER BY received_at,task_id',
-                (userid,),
+                'SELECT * FROM assistant_deliveries '
+                'WHERE (next_attempt_at IS NULL OR next_attempt_at <= %s) '
+                "AND (status='pending' "
+                "OR (status='failed' AND error_code='delivery_retryable') "
+                "OR (destination='assistant' AND status='failed' AND error_code='delivery_unknown' AND created_at>=%s)) "
+                'ORDER BY created_at, id LIMIT %s',
+                (_date(now), _date(retry_cutoff), limit),
             )
-            return [_task(row) for row in await cursor.fetchall()]
-
-    async def acknowledged(self, task_id: str) -> None:
-        stored = await self.get_task(task_id)
-        assert stored is not None
-        record = stored.record
-        if record.processing_status not in ('completed', 'failed'):
-            raise ValueError('不能确认未结束的助理任务')
-        # 消费确认与业务成功分离：失败保留全部账本，未交付或结果不明的动作不再阻塞队列。
-        if record.processing_status == 'completed' and any(
-            v.status != 'sent' for v in await self.deliveries(task_id)
-        ):
-            raise ValueError('不能确认尚未交付的任务')
-        await self.update(task_id, acknowledged_at=record.acknowledged_at or utc_now())
-        async with self.database._transaction() as cursor:
-            await cursor.execute(
-                'UPDATE assistant_task_executions SET delivery_token=NULL,lease_expires_at=NULL WHERE task_id=%s',
-                (task_id,),
-            )
+            return [_delivery(row) for row in await cursor.fetchall()]

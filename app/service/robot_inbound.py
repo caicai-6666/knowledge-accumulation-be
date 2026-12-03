@@ -9,13 +9,12 @@ from uuid import NAMESPACE_URL, uuid5
 
 from agent_core.core.context_rendering.attachment import render_attachments
 
-from app.infrastructure.assistant_queue import AssistantQueueError
 from app.infrastructure.dingtalk_robot import RobotUnavailable, RobotAttachmentInvalid
 from app.infrastructure.robot_attachment import AttachmentRejected, supported, to_pdf_async, validate_pdf
-from app.model.assistant_queue import AssistantUpload, PublishAssistantTask
 from app.model.question_file import UploadedFile
 from app.model.question_tree import utc_now
 from app.model.robot_inbox import RobotInboxFile, RobotInboxRecord
+from app.service.assistant_runtime import AssistantEnqueueError
 from app.service.employee_onboarding import EmployeeOnboardingService
 from app.service.middleware_user import MiddlewareUserSyncService
 
@@ -102,11 +101,11 @@ async def _finish_io(awaitable):
 
 
 class RobotInboundService:
-    def __init__(self, settings, repository, employees, queue, robot, files, *, clock=utc_now,
+    def __init__(self, settings, repository, employees, dispatcher, robot, files, *, clock=utc_now,
                  onboarding: EmployeeOnboardingService | None = None, reply_files=None,
                  registration: MiddlewareUserSyncService | None = None, mcp_client=None):
         self.settings, self.repository, self.employees = settings, repository, employees
-        self.queue, self.robot, self.files, self.clock = queue, robot, files, clock
+        self.dispatcher, self.robot, self.files, self.clock = dispatcher, robot, files, clock
         self.onboarding = onboarding
         self.registration = registration
         self.reply_files = reply_files
@@ -149,8 +148,9 @@ class RobotInboundService:
             if not supported(part):
                 return await self._reject(record, f'{_label(part,index)}：暂不支持该文件类型。'
                     '本条消息未接收，请调整后重新发送整条消息。')
-        limits = self.queue.client.settings
-        if len(parts) > limits.max_files:
+        max_files = getattr(self.settings, 'max_files', 10)
+        max_file_bytes = getattr(self.settings, 'max_file_bytes', 20971520)
+        if len(parts) > max_files:
             return await self._reject(record, '本条消息附件数量超出限制，请减少附件后重新发送整条消息。')
         if await self.employees.find_by_userid(message.userid) is None:
             if self.onboarding is None:
@@ -188,8 +188,8 @@ class RobotInboundService:
                 except FileNotFoundError:
                     original = await self.robot.download_file(part.download_code)
                     content = await _finish_io(self._convert_and_save(part, original, entry.reference,
-                        min(limits.max_file_bytes, self.files.max_bytes)))
-                if len(content) > limits.max_file_bytes:
+                        min(max_file_bytes, self.files.max_bytes)))
+                if len(content) > max_file_bytes:
                     raise AttachmentRejected('文件大小超出限制')
             except (AttachmentRejected, RobotAttachmentInvalid) as error:
                 reason = '文件为空或超过下载大小限制' if isinstance(error, RobotAttachmentInvalid) else str(error)
@@ -271,21 +271,24 @@ class RobotInboundService:
                     + timedelta(seconds=self.settings.publication_retry_window_seconds)):
                 await self._update(record, status='publish_blocked')
                 return
-            uploads = []
             for entry in record.files:
                 content = await self.files.read(entry.reference)
                 if len(content) != entry.size or hashlib.sha256(content).hexdigest() != entry.sha256:
                     raise ValueError('入站附件校验失败')
-                uploads.append(AssistantUpload(file_extension='pdf', content=content))
             record = await self._update(record, status='publish_unknown',
                 publish_started_at=record.publish_started_at or now,
                 next_attempt_at=now + timedelta(seconds=self.settings.inbound_retry_seconds))
             try:
-                await self.queue.publish(PublishAssistantTask(userid=record.userid, task_type='user_message',
-                    message=record.message, request_id=record.request_id), uploads=tuple(uploads))
-            except AssistantQueueError as error:
+                await self.dispatcher.enqueue_user_message(
+                    userid=record.userid,
+                    message=record.message,
+                    request_id=record.request_id,
+                    attachments=tuple(entry.reference for entry in record.files),
+                    created_at=record.created_at,
+                )
+            except AssistantEnqueueError as error:
                 if not error.uncertain:
-                    await self._update(record, status='publish_blocked' if error.status == 409 else 'publish_pending')
+                    await self._update(record, status='publish_blocked' if error.conflict else 'publish_pending')
                 raise
             record = await self._update(record, status='published')
         elif record.status == 'reply_pending':
@@ -299,7 +302,8 @@ class RobotInboundService:
                     await self._update(record, status='reply_pending')
                 raise
             record = await self._update(record, status='rejected')
-        if record.status in ('published', 'rejected'):
+        # 已发布消息保留本地文件与附件引用供助理读取和引用回复复用；仅拒收时清理临时文件。
+        if record.status == 'rejected':
             for entry in record.files:
                 await _finish_io(self.files.delete(entry.reference))
             if record.files:

@@ -4,11 +4,14 @@ import asyncio
 import hashlib
 import logging
 from typing import Annotated
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Request, Response
 
 from app.router.dependency import AuthenticatedUserDependency, reject_extra_input, user_bearer
+from app.router.feedback import FeedbackServiceDependency
 from app.schema.auth import AuthErrorResponse
+from app.service.feedback import FeedbackServiceError
 from app.model.question_tree import QuestionTreeNotFound, TreeID
 from app.model.question_file import AttachmentReference, FileID
 
@@ -99,3 +102,52 @@ async def attachment(request: Request, user: AuthenticatedUserDependency,
         raise HTTPException(503, '附件读取暂不可用', headers=_HEADERS) from None
     return Response(content, media_type=_MEDIA_TYPES[reference.type], headers={
         **_HEADERS, 'Content-Disposition': f'inline; filename="{reference.filename}"'})
+
+
+@router.get(
+    '/feedbacks/{feedback_id}/files/{file_id}',
+    response_class=Response,
+    summary='读取当前用户自己提交的反馈截图附件',
+    dependencies=[Depends(user_bearer)],
+    responses={
+        200: {'description': '已校验的反馈截图原始字节', 'content': {'image/png': {}, 'image/jpeg': {}, 'image/webp': {}}},
+        401: {'description': '用户 token 无效或中央会话失效', 'model': AuthErrorResponse},
+        404: {'description': '反馈记录或截图不存在，或不属于当前用户', 'model': AuthErrorResponse},
+        409: {'description': '截图本地副本校验失败', 'model': AuthErrorResponse},
+        422: {'description': '反馈编号、截图编号或请求参数不合法', 'model': AuthErrorResponse},
+        503: {'description': '用户反馈服务或认证依赖暂不可用', 'model': AuthErrorResponse},
+    },
+)
+async def read_feedback_file(
+    request: Request,
+    user: AuthenticatedUserDependency,
+    service: FeedbackServiceDependency,
+    feedback_id: Annotated[str, Path(min_length=1, max_length=128, pattern=r'\S', description='反馈唯一编号。')],
+    file_id: Annotated[
+        str,
+        Path(
+            min_length=1,
+            max_length=128,
+            pattern=r'^[A-Za-z0-9_-]{1,128}$',
+            description='反馈截图唯一标识（仅允许字母、数字、下划线与连字符）。',
+        ),
+    ],
+):
+    await reject_extra_input(request)
+    try:
+        content, media_type, download_name = await service.read_feedback_file(
+            userid=user.userid,
+            feedback_id=feedback_id,
+            file_id=file_id,
+        )
+    except FeedbackServiceError as exc:
+        raise HTTPException(exc.status_code, detail=exc.detail, headers=_HEADERS) from None
+    return Response(
+        content,
+        media_type=media_type,
+        headers={
+            'Content-Disposition': f"inline; filename*=UTF-8''{quote(download_name, safe='')}",
+            'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )

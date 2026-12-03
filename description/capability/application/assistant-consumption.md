@@ -1,6 +1,6 @@
 # 助理消费、运行时与可靠交付
 
-本文档说明个人助理如何通过中间件队列消费用户与跨助理消息、经 `agent-core` 执行任务并可靠交付到钉钉与目标助理。
+本文档说明个人助理如何通过 `agent-core` 原生持久化队列接收用户与跨助理消息、串行执行任务、在崩溃/重启后自动恢复队列并可靠交付到钉钉与目标助理。
 
 ---
 
@@ -8,14 +8,13 @@
 
 ```mermaid
 flowchart LR
-    MQ["中间件助理队列"] --> Consumer["AssistantConsumer<br/>GET_LOCK + 附件登记 + ack"]
-    Consumer --> Runtime["AssistantRuntimeService<br/>agent-core AgentRuntime + TreeAgent"]
-    Sched["AssistantSchedulerRunner<br/>1B 全局巡检"] --> Runtime
+    Inbound["RobotInboundService<br/>钉钉入站 + MCP 转 PDF"] -->|"enqueue_user_message<br/>priority=10, merge=True"| Runtime["AssistantRuntimeService<br/>agent-core AgentRuntime + TreeAgent"]
+    Runtime -->|"1B 原生提醒/心跳<br/>无状态队列恢复"| Sched["AssistantSchedulerRunner<br/>startup_recover + tick_once"]
     Runtime --> Hook["AssistantMessageRenderingHook<br/>钉钉正文转换"]
     Hook --> Outbox["assistant_deliveries Outbox"]
     Outbox --> Delivery["AssistantDeliveryService"]
     Delivery --> Robot["钉钉单聊机器人"]
-    Delivery --> MQ
+    Delivery -->|"enqueue_assistant_message<br/>priority=5, merge=False"| Runtime
 ```
 
 ---
@@ -23,22 +22,22 @@ flowchart LR
 ## 2. 核心组件与职责
 
 1. **`AssistantRuntimeService`（`app/service/assistant_runtime.py`）**：
-   - 基于 `agent_core.AgentRuntime` 与 `Models(VLLMClient, VLLMEmbedding, vllm_counter)`，按用户 `tree_id` 驻留 `TreeAgent(execution_mode='queue', workspace_retention='latest', persist_new_nodes=True)`。
-   - 通过 `build_assistant_tools` 装配全量 38 个模型可见工具：9 个 `agent-core` 内置工具（工作区、压缩、记忆检索、1B 提醒）、22 个本地助理工具（含定制 `finish_task`、`send_assistant_message`、画像/备忘/可见性/日程/文件检索/双源 `view_pdf` 等）以及 7 个 MCP 工具。
-   - 提供 `run_task_with_id(...) -> tuple[str, Any]`（`run_task(...)` 委托调用），在任务运行期间维护 `agent-core SessionTask.id -> 中间件队列 task_id` 映射，并通过 `_resolve_ledger_task_id` 统一解析交付账本主键：外层队列任务映射回队列 `task_id`，1B 内部提醒/心跳按需调用 `MySQLAssistantRepository.ensure_scheduled_execution` 幂等补齐已终态确认的账本行，满足 `assistant_deliveries` 外键约束且不进入 `awaiting_ack`。
-   - 统一注入 `AssistantMessageRenderingHook` 与 `on_final_deliver` 回调，使中间件任务与 1B 本地提醒/心跳共用同一套 Outbox 交付。
-   - `tick_user` 在调用 `AgentScheduler.tick()` 前先检查 `heartbeat.heartbeat_pending`：若对应心跳任务已脱离 `generating` 终态，则先尝试 `AssistantDeliveryService.flush` 再调用 `TaskRepository.acknowledge_heartbeat` 自愈清理；若任务记录已裁剪且不再是树 `active` 节点，则原子清空 `heartbeat_pending`，防止已终止心跳阻塞后续调度。
-2. **`AssistantConsumer`（`app/service/assistant_consumer.py`）**：
-   - 周期扫描在职员工，受 `max_concurrent_users` 信号量限制；按 `MySQLRepositoryBase.user_scope(userid)` 持跨实例 MySQL `GET_LOCK` 串行消费。
-   - 每次消费先恢复 `awaiting_ack` 中未确认的终态任务，再通过 `AssistantQueueService.execute_once` 领取租约、下载并校验附件（登记至 `uploaded_files` 与 `assistant_tree_files`）、拼装员工档案与来源说明到 `supplemental`；进入 `running` 时先绑定确定性占位 `node_id = task_node_id(record.task_id)` 满足 `AssistantTaskExecution` 状态机校验，调用 `AssistantRuntimeService.run_task_with_id(..., external_id=record.task_id)` 执行，并在 `completed` 终态回写 `agent-core` 真实节点 ID。
-   - 任务成功后刷新 `AssistantDeliveryService.flush(record.task_id)` 并确认队列 `ack`；任务异常标记 `failed` 后释放队列，避免毒丸任务永久阻塞。
+   - 基于 `agent_core.AgentRuntime(lease_seconds=...)` 与 `Models(VLLMClient, VLLMEmbedding, vllm_counter)`，按用户 `tree_id` 驻留 `TreeAgent(execution_mode='queue', workspace_retention='latest', persist_new_nodes=True)`，按助理强隔离持久化队列（`runtime_queue`）。
+   - 提供 `enqueue_user_message(...)` 与 `enqueue_assistant_message(...)` 两个非阻塞入队入口：
+     - **用户消息（`USER_MESSAGE_PRIORITY = 10`）**：入队前完成 `uploaded_files` 与 `assistant_tree_files` 登记（直接复用入站本地 `UploadFileStore` 引用），并按 `merge_with_previous=True`、`merge_separator='\n\n---\n\n'` 及容量/滑动时间窗配置（`merge_max_messages=20`、`merge_max_bytes=65536`、`merge_max_attachments=10`、`merge_interval_seconds=30`）在队内原子合并，同一任务的重复 `supplemental` 自动去重；
+     - **跨助理消息（`ASSISTANT_MESSAGE_PRIORITY = 5`）**：设 `source='business'`、`merge_with_previous=False` 独立入队，允许目标员工已离职。
+   - 通过 `build_assistant_tools` 装配全量模型可见工具，并统一注入 `AssistantMessageRenderingHook` 与 `on_final_deliver` 回调；通过 `_resolve_ledger_task_id` 读取 `current_tool_runtime()` 的 `agent-core` 任务 ID 并按需调用 `MySQLAssistantRepository.ensure_execution` 幂等补齐已终态确认的执行账本，满足 `assistant_deliveries` 外键约束。
+   - 提供无状态只读方法 `try_queue_status(tree_id)`，以及支持优雅停机的 `close(graceful=True, timeout=...)`（停领新任务、限时收尾或安全中止并保留 `runtime_queue`）。
+2. **`AssistantSchedulerRunner`（`app/service/assistant_runtime.py`）**：
+   - **启动恢复（`startup_recover`）**：服务启动时先扫描并补发 `assistant_deliveries` 中未送达或可重试的 Outbox 记录（`flush_pending_deliveries`），再通过 `try_queue_status` 无状态筛选出 `ready_count > 0` 或 `lease_expired` 的助理，按需恢复并唤醒队列（`recover_queues(recover_unleased=True)`）。
+   - **周期巡检（`tick_once`）**：Outbox 补发兜底 → 按助理隔离遍历（单助理模型调用或队列恢复失败仅记录告警 `userid`/`cause_type`/`cause_reason`，不中断本轮后续助理）→ 对有待处理项或过期租约的助理调用 `agent.resume(recover_expired=True)`（不跳过离职员工的助理队列）→ 对在职且队列空闲的助理在 `user_scope(userid)` 跨实例锁保护下执行 `tick_user`（驱动 1B 原生提醒与空闲心跳，并在心跳前自愈已终止的 `heartbeat_pending`）。
 3. **跨助理消息与可靠交付（`app/service/assistant_delivery.py`、`app/service/assistant_file_delivery.py`）**：
-   - `send_assistant_message` 在工具 `execute` 期凭 `current_tool_call_id` 幂等写入 `assistant_deliveries(destination='assistant')`，`after_commit` 触发 `flush` 发布至中间件队列。
+   - `send_assistant_message` 在工具 `execute` 期凭 `current_tool_call_id` 幂等写入 `assistant_deliveries(destination='assistant')`，`after_commit` 触发 `flush` 调用 `enqueue_assistant_message`（以 `external_id=item.request_id` 幂等入队）直接进入目标助理 `runtime_queue`。
    - 发往钉钉用户前先标记 `delivery_unknown`，再核对员工在职状态与附件归属（`AssistantFileDeliveryService` 经 `MySQLAssistantRepository.find_file` + `UploadedFileRepository.get_owned` + `UploadFileStore` 双次校验），防止离职通知或越权附件发送。
 
 ---
 
 ## 3. 启动开关与验证状态
 
-- 由环境变量 `ASSISTANT_ENABLED=true` 显式开启（默认 `false`），启用时要求同时启用中间件会话与钉钉机器人凭据。
-- 验证状态：已通过 `tests/assistant_v2/test_assistant_e2e.py` 与 `tests/assistant_v2/test_assistant_tools.py` 自动化验证（SQLite + Fake ChatProvider/Embedding + Mock DingTalk）；尚未执行真实钉钉单聊端到端收发验收。
+- 由环境变量 `ASSISTANT_ENABLED=true` 显式开启（默认 `false`），启用时要求同时启用中间件会话与钉钉机器人凭据；助理消息传递完全在本项目内部由 `agent-core` 完成，不依赖 `middleware-service` 助理队列。
+- 验证状态：已通过 `tests/assistant_v2/test_assistant_e2e.py` 与 `tests/assistant_v2/test_assistant_tools.py` 自动化验证（SQLite + `agent-core` 原生队列 + Fake ChatProvider/Embedding + Mock MCP/DingTalk）；尚未执行真实钉钉单聊线上收发验收。

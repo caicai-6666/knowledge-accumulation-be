@@ -19,9 +19,13 @@ class PlatformInfo(BaseModel):
 
 
 class MiddlewarePlatformInfo(PlatformInfo):
-    """完整上游响应；A2A职责供内部使用，不增加当前平台列表API字段。"""
+    """完整上游响应；A2A职责与运维标记供内部使用，不增加当前平台列表API字段。"""
 
     a2aresponsibility: str = Field(description='平台在 A2A 协作中的职责；参与 A2A 的子管理平台为非空说明，其他平台未配置或未开启 A2A 时为空字符串。')
+    supports_auto_ops: bool = Field(
+        default=False,
+        description='中间件配置声明的平台是否参与自动化运维；仅用于兼容上游目录结构，不进入门户公开响应。',
+    )
 
     @model_validator(mode='after')
     def require_sub_platform_responsibility(self):

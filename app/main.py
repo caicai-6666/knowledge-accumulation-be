@@ -31,12 +31,12 @@ from app.auth.developer import DeveloperAuthentication
 from app.auth.dingtalk import DingTalkAuthentication
 from app.auth.error import AuthUnavailable, InvalidCredentials
 from app.config.api import API_PREFIX
-from app.config.assistant_queue import load_assistant_queue_settings
 from app.config.assistant_runtime import AssistantRuntimeSettings, load_assistant_runtime_settings
 from app.config.auth import AuthSettings, load_auth_settings
 from app.config.avatar import AvatarSettings, load_avatar_settings
 from app.config.dingtalk_robot import load_dingtalk_robot_settings
 from app.config.embedding import load_optional_embedding_settings
+from app.config.feedback import FeedbackSettings, load_feedback_settings
 from app.config.file_retrieval import load_file_retrieval_settings
 from app.config.mcp import MCPSettings, load_mcp_settings
 from app.config.middleware import MiddlewareSettings, load_middleware_settings
@@ -44,12 +44,12 @@ from app.config.middleware_user import MiddlewareUserSyncSettings, load_middlewa
 from app.config.mllm import load_mllm_settings
 from app.config.platform_a2a import PlatformA2ASettings, load_platform_a2a_settings
 from app.config.registry_file import load_registry_file_settings
-from app.infrastructure.assistant_queue import AssistantQueueClient
 from app.infrastructure.avatar import AvatarStore
 from app.infrastructure.dingtalk import DingTalkClient
 from app.infrastructure.dingtalk_calendar import DingTalkCalendarClient
 from app.infrastructure.dingtalk_robot import DingTalkRobotClient
 from app.infrastructure.dingtalk_stream import DingTalkRobotStream
+from app.infrastructure.feedback_store import SQLiteFeedbackStore
 from app.infrastructure.mcp_client import MCPClientManager
 from app.infrastructure.middleware import MiddlewareClient
 from app.infrastructure.platform_a2a import PlatformA2AClient
@@ -67,12 +67,11 @@ from app.router.auth import router as auth_router
 from app.router.employee_avatar import router as employee_avatar_router
 from app.router.exploration import router as exploration_router
 from app.router.exploration_turn import router as exploration_turn_router
+from app.router.feedback import router as feedback_router
 from app.router.platform import router as platform_router
 from app.router.resource import router as resource_router
-from app.service.assistant_consumer import AssistantConsumer
 from app.service.assistant_delivery import AssistantDeliveryService
 from app.service.assistant_file_delivery import AssistantFileDeliveryService
-from app.service.assistant_queue import AssistantQueueService
 from app.service.assistant_runtime import AssistantRuntimeService, AssistantSchedulerRunner
 from app.service.auth import AuthService
 from app.service.calendar import CalendarService
@@ -83,6 +82,8 @@ from app.service.exploration_attachment import prepare_uploads_async
 from app.service.exploration_runtime import ExplorationRuntimeService
 from app.service.exploration_tree import ExplorationTreeService
 from app.service.exploration_turn import ExplorationTurnService
+from app.service.feedback import FeedbackService
+from app.service.feedback_result_consumer import FeedbackResultConsumer
 from app.service.file_retrieval import FileRetrievalService
 from app.service.middleware_session import MiddlewareSessionService
 from app.service.middleware_user import MiddlewareUserSyncService
@@ -123,6 +124,9 @@ def create_app(
     assistant_stream_factory=DingTalkRobotStream,
     assistant_finish_hooks=None,
     mysql_base: MySQLRepositoryBase | None = None,
+    feedback_settings: FeedbackSettings | None = None,
+    feedback_store: SQLiteFeedbackStore | None = None,
+    feedback_client: MiddlewareClient | None = None,
 ) -> FastAPI:
     # 钉钉旧接口在 URL 查询参数中携带应用 token；关闭默认明细日志，防止凭据进入日志。
     for logger_name in ('httpx', 'httpcore', 'uvicorn.access'):
@@ -259,10 +263,11 @@ def create_app(
             application.state.platform_directory_service = None
             application.state.platform_a2a_service = None
             application.state.assistant_runtime = None
-            application.state.assistant_consumer = None
             application.state.assistant_scheduler_runner = None
             application.state.assistant_robot_inbound = None
             application.state.assistant_robot_stream = None
+            application.state.feedback_service = None
+            application.state.feedback_result_consumer = None
 
             await service.start()
             if middleware.enabled:
@@ -304,6 +309,31 @@ def create_app(
                 application.state.platform_query_service = PlatformQueryService(
                     service, client, repository, timeout_seconds=auth.operation_timeout_seconds
                 )
+                fb_settings = feedback_settings if feedback_settings is not None else load_feedback_settings()
+                fb_store = feedback_store if feedback_store is not None else SQLiteFeedbackStore(fb_settings.directory)
+                fb_client = feedback_client if feedback_client is not None else client
+                fb_service = FeedbackService(
+                    store=fb_store,
+                    middleware_session=service,
+                    settings=fb_settings,
+                    middleware_settings=middleware,
+                    client=fb_client,
+                    owns_client=False,
+                )
+                fb_consumer = FeedbackResultConsumer(
+                    store=fb_store,
+                    middleware_session=service,
+                    settings=fb_settings,
+                    middleware_settings=middleware,
+                    client=fb_client,
+                    owns_client=False,
+                )
+                application.state.feedback_service = fb_service
+                application.state.feedback_result_consumer = fb_consumer
+                stack.push_async_callback(fb_service.close)
+                stack.push_async_callback(fb_consumer.close)
+                await fb_consumer.start()
+
                 registration = MiddlewareUserSyncService(
                     sync,
                     repository,
@@ -371,17 +401,11 @@ def create_app(
 
                 if assistant_settings.enabled:
                     assert robot_settings is not None
-                    queue_client = AssistantQueueClient(
-                        str(middleware.base_url),
-                        settings=load_assistant_queue_settings(),
-                    )
-                    stack.push_async_callback(queue_client.close)
                     robot = assistant_robot_client or DingTalkRobotClient(robot_settings)
                     stack.push_async_callback(robot.close)
-                    queue = AssistantQueueService(service, queue_client, platform_code=middleware.platform_code)
-                    stack.push_async_callback(queue.close)
 
                     assistant_repository = MySQLAssistantRepository(db_base)
+                    await assistant_repository.validate_schema()
                     file_delivery = AssistantFileDeliveryService(
                         assistant_repository,
                         uploaded_file_repository,
@@ -399,7 +423,6 @@ def create_app(
 
                     delivery = AssistantDeliveryService(
                         assistant_repository,
-                        queue,
                         robot,
                         file_delivery=file_delivery,
                         employees=repository,
@@ -433,23 +456,17 @@ def create_app(
                         file_visibility_service=file_visibility,
                         file_note_repository=AssistantFileNoteRepository(db_base),
                         portrait_repository=assistant_repository.portraits,
-                    )
-                    application.state.assistant_runtime = assistant_runtime
-                    stack.push_async_callback(assistant_runtime.close)
-
-                    consumer = AssistantConsumer(
-                        assistant_settings,
-                        assistant_repository,
-                        queue,
-                        delivery,
-                        repository,
-                        files,
-                        assistant_runtime,
+                        runtime_config=assistant_settings,
                         file_registration=file_registration,
                     )
-                    application.state.assistant_consumer = consumer
-                    stack.push_async_callback(consumer.close)
-                    await consumer.start()
+                    delivery.bind_dispatcher(assistant_runtime)
+                    application.state.assistant_runtime = assistant_runtime
+                    stack.push_async_callback(
+                        lambda: assistant_runtime.close(
+                            graceful=True,
+                            timeout=assistant_settings.shutdown_timeout_seconds,
+                        )
+                    )
 
                     scheduler_runner = AssistantSchedulerRunner(
                         assistant_repository,
@@ -458,18 +475,22 @@ def create_app(
                         poll_seconds=min(
                             assistant_settings.heartbeat_poll_seconds,
                             assistant_settings.reminder_poll_seconds,
+                            assistant_settings.poll_seconds,
                         ),
                         enabled=True,
+                        delivery_service=delivery,
+                        publication_retry_window_seconds=assistant_settings.publication_retry_window_seconds,
                     )
                     application.state.assistant_scheduler_runner = scheduler_runner
                     stack.push_async_callback(scheduler_runner.close)
                     await scheduler_runner.start()
 
+                    inbox_repo = RobotInboxRepository(db_base)
                     inbound = RobotInboundService(
                         assistant_settings,
-                        RobotInboxRepository(db_base),
+                        inbox_repo,
                         repository,
-                        queue,
+                        assistant_runtime,
                         robot,
                         files,
                         onboarding=onboarding,
@@ -479,6 +500,7 @@ def create_app(
                             assistant_repository,
                             files,
                             platform_code=middleware.platform_code,
+                            inbox=inbox_repo,
                         ),
                         mcp_client=active_mcp,
                     )
@@ -502,6 +524,7 @@ def create_app(
     application.include_router(platform_router, prefix=API_PREFIX)
     application.include_router(exploration_router, prefix=API_PREFIX)
     application.include_router(exploration_turn_router, prefix=API_PREFIX)
+    application.include_router(feedback_router, prefix=API_PREFIX)
 
     @application.exception_handler(RequestValidationError)
     async def validation_error(request, error):

@@ -1,5 +1,6 @@
 """中间件平台登录与心跳的异步 HTTP 适配。"""
 
+from datetime import datetime
 from typing import Literal
 
 import httpx
@@ -140,3 +141,236 @@ class MiddlewareClient:
         if count != table.relation_count:
             raise ValueError('管理员全表响应关系数与提交数量不一致')
         return count
+
+    async def get_feedback_channel_status(
+        self, *, token: SecretStr, userid: str
+    ) -> 'MiddlewareFeedbackChannelStatus':
+        """查询当前反馈通道开启状态及当前用户在当前批次的提交状态。"""
+        response = await self._http.get(
+            'middleware-service/api/feedbacks/channel-status',
+            params={'userid': userid},
+            headers={'Authorization': f'Bearer {token.get_secret_value()}'},
+        )
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError('反馈通道状态查询必须返回 200')
+        return MiddlewareFeedbackChannelStatus.model_validate(response.json())
+
+    async def publish_feedback(
+        self,
+        *,
+        token: SecretStr,
+        userid: str,
+        page_url: str,
+        page_title: str | None,
+        category: Literal['bug', 'feature', 'data_issue'],
+        description: str,
+        suggestion: str | None,
+        request_id: str | None,
+        files: list[tuple[str, bytes, str, str]] | None = None,
+        timeout_seconds: float | None = None,
+    ) -> 'MiddlewareFeedbackPublishResponse':
+        """向中间件提交用户需求反馈；存在截图附件时使用 multipart/form-data。"""
+        headers = {'Authorization': f'Bearer {token.get_secret_value()}'}
+        kwargs: dict = {'headers': headers}
+        if timeout_seconds is not None:
+            kwargs['timeout'] = timeout_seconds
+
+        attachments = files or []
+        if attachments:
+            form_data: dict[str, str | list[str]] = {
+                'userid': userid,
+                'page_url': page_url,
+                'category': category,
+                'description': description,
+                'file_extensions': [ext for _, _, ext, _ in attachments],
+            }
+            if page_title is not None:
+                form_data['page_title'] = page_title
+            if suggestion is not None:
+                form_data['suggestion'] = suggestion
+            if request_id is not None:
+                form_data['request_id'] = request_id
+            kwargs['data'] = form_data
+            kwargs['files'] = [
+                ('files', (file_name, content_bytes, content_type))
+                for file_name, content_bytes, _, content_type in attachments
+            ]
+        else:
+            payload: dict[str, object] = {
+                'userid': userid,
+                'page_url': page_url,
+                'category': category,
+                'description': description,
+            }
+            if page_title is not None:
+                payload['page_title'] = page_title
+            if suggestion is not None:
+                payload['suggestion'] = suggestion
+            if request_id is not None:
+                payload['request_id'] = request_id
+            kwargs['json'] = payload
+
+        response = await self._http.post('middleware-service/api/feedbacks/publish', **kwargs)
+        response.raise_for_status()
+        if response.status_code != 201:
+            raise ValueError('反馈发布成功响应必须为 201')
+        return MiddlewareFeedbackPublishResponse.model_validate(response.json())
+
+    async def pull_feedback_result(
+        self, *, token: SecretStr
+    ) -> 'MiddlewareFeedbackResultDelivery | None':
+        """从中间件拉取一条待确认的用户反馈处理结果；队列为空返回 None。"""
+        response = await self._http.post(
+            'middleware-service/api/feedback-results/pull',
+            headers={'Authorization': f'Bearer {token.get_secret_value()}'},
+        )
+        response.raise_for_status()
+        if response.status_code == 204:
+            return None
+        if response.status_code != 200:
+            raise ValueError('反馈结果拉取必须返回 200 或 204')
+        return MiddlewareFeedbackResultDelivery.model_validate(response.json())
+
+    async def ack_feedback_result(
+        self, *, token: SecretStr, message_id: str
+    ) -> 'MiddlewareFeedbackResultAck':
+        """向中间件确认反馈处理结果已在本地持久化落库。"""
+        response = await self._http.post(
+            'middleware-service/api/feedback-results/ack',
+            headers={'Authorization': f'Bearer {token.get_secret_value()}'},
+            json={'message_id': message_id},
+        )
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError('反馈结果确认必须返回 200')
+        result = MiddlewareFeedbackResultAck.model_validate(response.json())
+        if result.message_id != message_id:
+            raise ValueError('反馈结果确认消息标识与请求不一致')
+        return result
+
+
+class MiddlewareFeedbackFile(BaseModel):
+    """中间件返回的反馈截图元数据。"""
+
+    model_config = ConfigDict(frozen=True, extra='ignore')
+
+    file_id: str = Field(min_length=1, max_length=128, strict=True)
+    file_extension: Literal['png', 'jpg', 'jpeg', 'webp']
+
+    @model_validator(mode='after')
+    def valid_file(self):
+        if not self.file_id.strip():
+            raise ValueError('反馈截图 file_id 不能为空白')
+        return self
+
+
+class MiddlewareFeedbackChannelStatus(BaseModel):
+    """中间件反馈通道及用户提交状态响应。"""
+
+    model_config = ConfigDict(frozen=True, extra='ignore')
+
+    enabled: bool = Field(strict=True)
+    batch_id: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    has_submitted: bool | None = Field(default=None, strict=True)
+    feedback_id: str | None = None
+
+    @model_validator(mode='after')
+    def valid_status(self):
+        for dt in (self.created_at, self.updated_at):
+            if dt is not None and dt.utcoffset() is None:
+                raise ValueError('反馈通道时间必须包含时区')
+        if self.enabled:
+            if not self.batch_id or not self.batch_id.strip():
+                raise ValueError('开启反馈通道时必须返回 batch_id')
+            if self.has_submitted is None:
+                raise ValueError('开启反馈通道并携带 userid 时必须返回 has_submitted')
+        return self
+
+
+class MiddlewareFeedbackItem(BaseModel):
+    """中间件发布接口返回的反馈主体信息。"""
+
+    model_config = ConfigDict(frozen=True, extra='ignore')
+
+    feedback_id: str = Field(min_length=1, max_length=128, strict=True)
+    batch_id: str = Field(min_length=1, max_length=128, strict=True)
+    source_platform_code: str = Field(pattern=r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$')
+    userid: str = Field(min_length=1, max_length=128, strict=True)
+    page_url: str = Field(min_length=1, max_length=512, strict=True)
+    page_title: str | None = Field(default=None, max_length=128)
+    category: Literal['bug', 'feature', 'data_issue']
+    description: str = Field(min_length=1, max_length=2000, strict=True)
+    suggestion: str | None = Field(default=None, max_length=2000)
+    request_id: str | None = Field(default=None, max_length=128)
+    files: list[MiddlewareFeedbackFile] = Field(default_factory=list)
+    created_at: datetime
+
+    @model_validator(mode='after')
+    def valid_item(self):
+        if any(not v.strip() for v in (self.feedback_id, self.batch_id, self.userid, self.page_url, self.description)):
+            raise ValueError('反馈主体必填字段不能为空白')
+        if self.created_at.utcoffset() is None:
+            raise ValueError('反馈创建时间必须包含时区')
+        return self
+
+
+class MiddlewareFeedbackPublishResponse(BaseModel):
+    """中间件反馈发布接口 201 响应。"""
+
+    model_config = ConfigDict(frozen=True, extra='ignore')
+
+    status: Literal['published']
+    duplicate: bool = Field(strict=True)
+    feedback: MiddlewareFeedbackItem
+
+
+class MiddlewareFeedbackResultMessage(BaseModel):
+    """中间件反馈处理结果队列消息体。"""
+
+    model_config = ConfigDict(frozen=True, extra='ignore')
+
+    message_id: str = Field(min_length=1, max_length=128, strict=True)
+    target_platform_code: str = Field(pattern=r'^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$')
+    feedback_id: str = Field(min_length=1, max_length=128, strict=True)
+    userid: str = Field(min_length=1, max_length=128, strict=True)
+    status: Literal['resolved', 'rejected', 'deferred']
+    description: str = Field(max_length=2000, strict=True)
+    created_at: datetime
+
+    @model_validator(mode='after')
+    def valid_message(self):
+        if any(not v.strip() for v in (self.message_id, self.feedback_id, self.userid)):
+            raise ValueError('反馈结果消息标识与用户不得为空白')
+        if self.status == 'rejected' and not self.description.strip():
+            raise ValueError('拒绝处理结果必须包含说明')
+        if self.created_at.utcoffset() is None:
+            raise ValueError('反馈结果时间必须包含时区')
+        return self
+
+
+class MiddlewareFeedbackResultDelivery(BaseModel):
+    """中间件反馈处理结果拉取响应（无 offset，按租约和 message_id 确认）。"""
+
+    model_config = ConfigDict(frozen=True, extra='ignore')
+
+    message: MiddlewareFeedbackResultMessage
+    lease_expires_at: datetime
+
+    @model_validator(mode='after')
+    def valid_delivery(self):
+        if self.lease_expires_at.utcoffset() is None:
+            raise ValueError('反馈结果租约时间必须包含时区')
+        return self
+
+
+class MiddlewareFeedbackResultAck(BaseModel):
+    """中间件反馈处理结果确认响应。"""
+
+    model_config = ConfigDict(frozen=True, extra='ignore')
+
+    message_id: str = Field(min_length=1, max_length=128, strict=True)
+    status: Literal['acknowledged']
+    duplicate: bool = Field(strict=True)

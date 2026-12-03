@@ -1,18 +1,20 @@
 """消费权威发送记录；消息先提交后发送，结果不明时不盲目重发机器人消息。"""
 import logging
-from app.infrastructure.assistant_queue import AssistantQueueError
 from app.infrastructure.dingtalk_robot import RobotUnavailable
-from app.model.assistant_queue import PublishAssistantTask
 from app.model.question_tree import utc_now
+from app.service.assistant_runtime import AssistantEnqueueError
 
 logger=logging.getLogger(__name__)
 
 
 class AssistantDeliveryService:
-    def __init__(self,repository,queue,robot,*,publication_retry_window_seconds=3600,file_delivery=None,employees=None):
-        self.repository,self.queue,self.robot=repository,queue,robot
+    def __init__(self,repository,robot,*,dispatcher=None,publication_retry_window_seconds=3600,file_delivery=None,employees=None):
+        self.repository,self.robot,self.dispatcher=repository,robot,dispatcher
         self.publication_retry_window_seconds=publication_retry_window_seconds
         self.file_delivery,self.employees=file_delivery,employees
+
+    def bind_dispatcher(self, dispatcher) -> None:
+        self.dispatcher = dispatcher
 
     async def flush(self,task_id):
         for item in await self.repository.deliveries(task_id):
@@ -23,7 +25,7 @@ class AssistantDeliveryService:
         if item.status=='sent':return True
         if item.error_code=='delivery_unknown':
             if item.destination=='user':return False
-            # 重试窗口必须短于中间件幂等回执保留期，超过窗口的未知结果只保留待核对。
+            # 重试窗口必须短于持久化幂等保留期，超过窗口的未知结果只保留待核对。
             if (utc_now()-item.created_at).total_seconds()>self.publication_retry_window_seconds:return False
         attempt_options={} if retry_after_seconds is None else {"retry_after_seconds":retry_after_seconds}
         if not await self.repository.delivery_attempt(item,**attempt_options):return False
@@ -52,12 +54,17 @@ class AssistantDeliveryService:
                     response=await self.robot.send_file(item.recipient_userid,*attachment)
                 receipt={'processQueryKey':response.processQueryKey}
             else:
-                response=await self.queue.publish(PublishAssistantTask(userid=item.recipient_userid,
-                    task_type=item.task_type,message=item.message,request_id=item.request_id,
-                    source_assistant_id=item.userid if item.task_type=='assistant_message' else None))
-                receipt={'task_id':response.task.task_id,'duplicate':response.duplicate}
+                if self.dispatcher is None:
+                    raise AssistantEnqueueError('个人助理运行时分发器未装配', uncertain=False)
+                receipt = await self.dispatcher.enqueue_assistant_message(
+                    recipient_userid=item.recipient_userid,
+                    source_userid=item.userid,
+                    message=item.message,
+                    request_id=item.request_id,
+                    created_at=item.created_at,
+                )
             await self.repository.delivery_result(item,receipt=receipt)
-        except (RobotUnavailable,AssistantQueueError) as error:
+        except (RobotUnavailable,AssistantEnqueueError) as error:
             # 明确未成功可稍后重试。超时/取消/回执未能持久化保留预先写入的 unknown。
             if not error.uncertain:
                 await self.repository.delivery_result(item,retryable=True)

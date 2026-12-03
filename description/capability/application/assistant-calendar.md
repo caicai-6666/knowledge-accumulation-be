@@ -122,7 +122,7 @@
 | [dingtalk_calendar.py](../../../app/infrastructure/dingtalk_calendar.py) | 复用钉钉认证，读取 unionId 和日程视图；没有日程写入方法。 |
 | [calendar.py 服务](../../../app/service/calendar.py) | 人员边界、分页去重、快照和查询总超时。 |
 | [main.py](../../../app/main.py) | 助理启用时装配共享读取服务和 HTTP 客户端，退出时关闭。 |
-| [assistant_consumer.py](../../../app/service/assistant_consumer.py) | 每任务注册工具，创建并释放独立结果池；探索模式不注入。 |
+| [assistant_runtime.py](../../../app/service/assistant_runtime.py) / [factory.py](../../../app/agent/assistant/factory.py) | 个人助理运行时统一注入日程工具并按任务创建释放独立结果池；探索模式不注入。 |
 
 复用 `DINGTALK_CORP_ID`、`DINGTALK_APP_KEY`、`DINGTALK_APP_SECRET` 和 `DINGTALK_TIMEOUT_SECONDS`，与现有员工资料读取使用同一组应用凭据来源。要求通讯录读取权限/可见范围，以及 `Calendar.Event.Read`；不需要 `Calendar.EventSchedule.Read`。无新增环境变量、SQL 迁移或外部 HTTP 业务接口。启动助理需继续满足现有助理开关和依赖条件。
 

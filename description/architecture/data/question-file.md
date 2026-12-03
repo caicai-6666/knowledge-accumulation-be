@@ -17,7 +17,7 @@
 ## 2. 转换与登记流程
 
 1. **探索模式上传**：`POST /exploration/trees/{tree_id}/turns` 接收原始文件（PDF、图片、Office 文档，单份 ≤ 10 MiB、合计 ≤ 20 MiB），经 `app/service/exploration_attachment.py` 调用外部 MCP `file_conversion` 统一转为 PDF 并用 PyMuPDF 校验，随后写入 `UploadFileStore` 并在 `exploration_tree_files` 中登记 `(tree_id, owner_userid, file_id, filename)`。
-2. **个人助理入站与消费**：钉钉入站阶段由 `RobotInboundService` 经 `app/infrastructure/robot_attachment.py` 调用 MCP `file_conversion` 转 PDF 暂存并上传中间件队列（此时不登记 `uploaded_files`）；消费阶段由 `AssistantConsumer` 下载后按稳定 UUID 落盘，登记到 `uploaded_files`（默认 `private`）及 `assistant_tree_files`。
+2. **个人助理入站与留存**：钉钉入站阶段由 `RobotInboundService` 经 `app/infrastructure/robot_attachment.py` 调用 MCP `file_conversion` 转 PDF 写入 `UploadFileStore`；发布到 `agent-core` 本地队列时由 `AssistantRuntimeService.enqueue_user_message` 将同一本地引用幂等登记到 `uploaded_files`（默认 `private`）及 `assistant_tree_files` 并长期保留（仅在整条拒收时清理临时文件），彻底消除附件经外部队列上传再下载的冗余往返。
 
 ---
 
