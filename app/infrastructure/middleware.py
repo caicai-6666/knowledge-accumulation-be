@@ -7,7 +7,15 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, TypeAdapter, model_validator
 
 from app.model.platform_admin import PlatformAdminTable, PlatformAdminTableResult
-from app.model.middleware_user import MiddlewareUserInfo, MiddlewareUserTableResult, MiddlewareUserLoginStatus, MiddlewareUserLoginQueryStatus
+from app.model.middleware_user import (
+    MiddlewareUserBasicInfo,
+    MiddlewareUserInfo,
+    MiddlewareUserLoginQueryStatus,
+    MiddlewareUserLoginStatus,
+    MiddlewareUserPortrait,
+    MiddlewareUserPortraitTableResult,
+    MiddlewareUserTableResult,
+)
 from app.model.platform import MiddlewarePlatformInfo
 
 
@@ -129,6 +137,40 @@ class MiddlewareClient:
         if [(user.userid, user.employment_status) for user in result.users] != expected:
             raise ValueError('用户总表响应的用户顺序或任职状态与提交内容不一致')
         return result.count
+
+    async def replace_user_portraits(self, portraits: list[MiddlewareUserPortrait], token: SecretStr) -> int:
+        if len({item.userid for item in portraits}) != len(portraits):
+            raise ValueError('用户画像总表不能包含重复 userid')
+        response = await self._http.post(
+            'middleware-service/api/user/portraits/full-table',
+            headers={'Authorization': f'Bearer {token.get_secret_value()}'},
+            json={'portraits': [item.model_dump(mode='json') for item in portraits]},
+        )
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError('用户画像全表同步必须返回 200')
+        result = MiddlewareUserPortraitTableResult.model_validate(response.json())
+        if result.count != len(portraits):
+            raise ValueError('用户画像全表响应数量与提交数量不一致')
+        return result.count
+
+    async def get_user_basic_info(self, userid: str, token: SecretStr) -> MiddlewareUserBasicInfo | None:
+        if not isinstance(userid, str) or not userid.strip():
+            raise ValueError('用户标识不能为空')
+        response = await self._http.post(
+            'middleware-service/api/user/info',
+            headers={'Authorization': f'Bearer {token.get_secret_value()}'},
+            json={'userid': userid},
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        if response.status_code != 200:
+            raise ValueError('用户基础资料查询必须返回 200')
+        result = MiddlewareUserBasicInfo.model_validate(response.json())
+        if result.userid != userid:
+            raise ValueError('用户基础资料响应中的 userid 与请求不一致')
+        return result
 
     async def replace_platform_admin_table(self, admins: dict[str, list[str]], token: SecretStr) -> int:
         table = PlatformAdminTable(admins=admins)

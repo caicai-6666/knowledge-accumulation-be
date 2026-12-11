@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+import inspect
 import logging
 from typing import Any, Literal
 
@@ -119,6 +121,28 @@ def build_default_runtime_settings(*, mllm_settings: MLLMSettings | None = None)
     return RuntimeSettings(context_window_tokens=core_mllm.context_window_tokens, generation=core_mllm.generation)
 
 
+def _supports_dynamic_context_provider(runtime: Any | None) -> bool:
+    """探测 AgentRuntime 是否支持 dynamic_context_provider，兼容注入的轻量测试桩。"""
+    target = runtime if runtime is not None else AgentRuntime
+    try:
+        create_params = inspect.signature(target.create).parameters
+        restore_params = inspect.signature(target.restore).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return 'dynamic_context_provider' in create_params and 'dynamic_context_provider' in restore_params
+
+
+@dataclass(frozen=True)
+class _ExplorationDynamicContextProvider:
+    """支持值比较的探索动态上下文回调，避免 Session 复开误判为配置漂移。"""
+
+    loader: Any
+    userid: str
+
+    async def __call__(self) -> str | None:
+        return await self.loader.render_dynamic_context(self.userid)
+
+
 class ExplorationRuntimeService:
     """管理探索模式 `AgentRuntime`、每棵树的 `TreeAgent` 驻留及工具装配。"""
 
@@ -137,6 +161,7 @@ class ExplorationRuntimeService:
         platform_directory_service: Any = None,
         platform_a2a_service: Any = None,
         enable_a2a: bool = False,
+        user_context_loader: Any = None,
         extra_tools: Sequence[Any] = (),
         progress_reminder_interval_seconds: float | None = 60.0,
         capacity: int = 100,
@@ -154,6 +179,7 @@ class ExplorationRuntimeService:
         self._platform_directory_service = platform_directory_service
         self._platform_a2a_service = platform_a2a_service
         self._enable_a2a = enable_a2a
+        self._user_context_loader = user_context_loader
         self._extra_tools = tuple(extra_tools)
         self._progress_reminder_interval_seconds = progress_reminder_interval_seconds
         self._capacity = capacity
@@ -172,8 +198,9 @@ class ExplorationRuntimeService:
         registry_file_access: Any = None,
         platform_a2a_service: Any = None,
         enable_a2a: bool | None = None,
+        user_context_loader: Any = None,
     ) -> None:
-        """允许 lifespan 在中间件启动后补绑平台目录、远程文件访问与 A2A 服务。"""
+        """允许 lifespan 在中间件启动后补绑平台目录、远程文件访问、A2A 与用户画像加载服务。"""
         if platform_directory_service is not None:
             self._platform_directory_service = platform_directory_service
         if registry_file_access is not None:
@@ -182,6 +209,8 @@ class ExplorationRuntimeService:
             self._platform_a2a_service = platform_a2a_service
         if enable_a2a is not None:
             self._enable_a2a = enable_a2a
+        if user_context_loader is not None:
+            self._user_context_loader = user_context_loader
 
     async def _ensure_runtime(self) -> AgentRuntime:
         if self._closed:
@@ -262,6 +291,12 @@ class ExplorationRuntimeService:
         guidance_factory = build_exploration_guidance_factory(
             interval_seconds=self._progress_reminder_interval_seconds,
         )
+        dynamic_kwargs: dict[str, Any] = {}
+        if self._user_context_loader is not None and _supports_dynamic_context_provider(runtime):
+            dynamic_kwargs['dynamic_context_provider'] = _ExplorationDynamicContextProvider(
+                self._user_context_loader,
+                user.userid,
+            )
         async with self._lock:
             existing = self._agents.get(tree_id)
             if existing is not None:
@@ -276,6 +311,7 @@ class ExplorationRuntimeService:
                     execution_mode='interruptible',
                     guidance_factory=guidance_factory,
                     prompt_options=prompt_options,
+                    **dynamic_kwargs,
                 )
             except KeyError:
                 agent = await runtime.create(
@@ -288,6 +324,7 @@ class ExplorationRuntimeService:
                     workspace_retention='per_node',
                     guidance_factory=guidance_factory,
                     prompt_options=prompt_options,
+                    **dynamic_kwargs,
                 )
             self._agents[tree_id] = agent
             return agent

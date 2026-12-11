@@ -1,8 +1,9 @@
 """中央用户资料与登录状态的严格出站 DTO，不包含平台或用户 token。"""
 
+from datetime import datetime
 from typing import Annotated
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, StringConstraints, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StrictBool, StringConstraints, field_validator, model_validator
 
 from app.model.personnel import PlatformCode, EmploymentStatus
 
@@ -79,3 +80,88 @@ class MiddlewareUserLoginQueryStatus(MiddlewareUserLoginStatus):
         if 'employment_status' in self.model_fields_set and ((self.employment_status is not None) != self.is_logged_in):
             raise ValueError('中央任职状态与登录状态不一致')
         return self
+
+
+PortraitSyncText = Annotated[str, StringConstraints(strict=True, strip_whitespace=True, min_length=1)]
+
+
+class MiddlewareUserPortrait(BaseModel):
+    """推送到中间件的主用户三分区私有画像全表条目。"""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    userid: str = Field(
+        strict=True,
+        min_length=1,
+        max_length=128,
+        pattern=r'\S',
+        description='主用户员工 userid。',
+    )
+    preference: list[PortraitSyncText] = Field(
+        default_factory=list,
+        description='用户偏好区记录正文列表。',
+    )
+    work_scope: list[PortraitSyncText] = Field(
+        default_factory=list,
+        description='用户主要工作范围区记录正文列表。',
+    )
+    recent_work: list[PortraitSyncText] = Field(
+        default_factory=list,
+        description='用户近期工作区记录正文列表。',
+    )
+    updated_at: datetime = Field(description='本次同步生成时间戳，必须包含时区信息。')
+
+    @field_validator('updated_at')
+    @classmethod
+    def require_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError('画像同步时间必须包含时区')
+        return value
+
+
+class MiddlewareUserPortraitTableResult(BaseModel):
+    """中间件主用户画像全表同步回执。"""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    count: int = Field(strict=True, ge=0, description='中间件确认保存的主用户画像总数，必须等于提交数量。')
+
+
+class MiddlewareUserPortraitDetail(BaseModel):
+    """中间件 `/api/user/info` 返回的主用户三分区画像明细。"""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    preference: list[PortraitSyncText] = Field(default_factory=list, description='用户偏好区记录正文列表。')
+    work_scope: list[PortraitSyncText] = Field(default_factory=list, description='用户主要工作范围区记录正文列表。')
+    recent_work: list[PortraitSyncText] = Field(default_factory=list, description='用户近期工作区记录正文列表。')
+    updated_at: datetime = Field(description='画像同步时间戳（ISO-8601），必须包含时区信息。')
+
+    @field_validator('updated_at', mode='before')
+    @classmethod
+    def reject_numeric_timestamp(cls, value):
+        if isinstance(value, (int, float, bool)):
+            raise ValueError('画像更新时间必须为带时区的 ISO-8601 时间字符串')
+        return value
+
+    @field_validator('updated_at')
+    @classmethod
+    def require_timezone(cls, value: datetime) -> datetime:
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError('画像更新时间必须包含时区')
+        return value
+
+
+class MiddlewareUserBasicInfo(BaseModel):
+    """中间件 `POST /api/user/info` 返回的用户基础资料与可选主用户画像。"""
+
+    model_config = ConfigDict(frozen=True, extra='forbid')
+
+    userid: str = Field(strict=True, min_length=1, max_length=128, pattern=r'\S', description='用户唯一标识。')
+    username: str = Field(strict=True, min_length=1, max_length=200, pattern=r'\S', description='用户展示姓名。')
+    departments: Departments = Field(default_factory=list, description='用户所属部门名称列表。')
+    employment_status: EmploymentStatus = Field(default='employed', description='用户任职状态：employed 在职，resigned 离职。')
+    portrait: MiddlewareUserPortraitDetail | None = Field(
+        default=None,
+        description='已同步到中间件的主用户三分区画像；尚未同步时为 null。',
+    )

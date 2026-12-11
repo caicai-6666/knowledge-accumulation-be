@@ -102,6 +102,7 @@ def build_assistant_tools(
     file_note_repository: Any | None = None,
     file_disclosure_source: Any | None = None,
     portrait_repository: Any | None = None,
+    resolve_portrait_task_id: Callable[[], Awaitable[str]] | None = None,
     employee_directory: Any | None = None,
     recipient_exists: Callable[[str], Awaitable[bool]] | None = None,
     record_assistant_delivery: DeliveryRecorder | None = None,
@@ -193,7 +194,13 @@ def build_assistant_tools(
             )
         )
         tools.append(build_view_portrait_query_registration(portrait_viewer))
-        tools.extend(PortraitMutationTools(portrait_repository, user_id).registrations())
+        tools.extend(
+            PortraitMutationTools(
+                portrait_repository,
+                user_id,
+                resolve_task_id=resolve_portrait_task_id,
+            ).registrations()
+        )
 
     if employee_directory is not None:
         assistant_pool = build_assistant_query_pool()

@@ -37,6 +37,7 @@ flowchart LR
 - **取消**：`POST /turns/{turn_id}/cancel` 调用 `TreeAgent.stop(turn_id)`，等待收束至终态；重复取消幂等。
 - **改向**：`POST /turns` 携带 `supersedes_turn_id` 时直接调用 `agent-core` 原生 `TreeAgent.redirect(..., deferred=True)`，旧任务立即中断收束为 `superseded`，新任务保持 `pending_activation` 等待前端订阅时 `activate()` 并自动继承旧任务的 `advance_head`。对在途旧任务的 `old_worker` 仅执行短时非取消等待（`0.3s`），避免旧任务正在执行跨平台 A2A 等长耗时工具时阻塞改向注册接口与树锁；若竞态下 `agent.redirect` 抛出 `StorageConflict`，清理本次未生效上传文件并返回 `409 Conflict`。
 - **附件**：`multipart/form-data` 上传文件经 [附件统一转 PDF](../../../capability/application/attachment-conversion.md) 转换后写入 `UploadFileStore`，并登记到 `exploration_tree_files` 供 `view_pdf` 按当前用户与当前树鉴权；删除问答树时先停任务并 `close_tree`，再原子清理 `agent-core` 数据（含 `display:*`）、业务表记录与磁盘附件。
+- **用户背景与画像只读注入**：当接入中间件会话时，`ExplorationRuntimeService` 通过 `ExplorationUserContextLoader`（`app/service/exploration_user_context.py`）传入 `agent-core` 的 `dynamic_context_provider`。每轮任务执行期实时请求中间件 `POST /api/user/info` 拉取当前用户基础资料与已同步的主用户三分区画像，紧随工作区消息之后注入（不进 `system_prompt` 和历史消息，且不输出数据库 `key`）；中间件不可用、401 或超时时记录脱敏日志并返回 `None` 温和降级，不阻断探索问答。`build_exploration_role_prompt()` 同步注入 `_EXPLORATION_USER_PORTRAIT_PROMPT`，明确仅作只读背景参考、严禁宣称修改或持久化画像。
 
 ---
 

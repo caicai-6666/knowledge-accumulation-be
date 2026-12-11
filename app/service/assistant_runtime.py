@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 import hashlib
+import inspect
 import logging
 from typing import Any
 
@@ -18,6 +19,7 @@ from agent_core.tasks import TaskRepository
 
 from app.agent.assistant import (
     ASSISTANT_BUILTIN_TOOLS,
+    ASSISTANT_HEARTBEAT_MESSAGE,
     build_assistant_prompt_options,
     build_assistant_role_prompt,
     build_assistant_tools,
@@ -71,6 +73,17 @@ def _current_runtime_task_meta() -> tuple[str | None, str | None, str | None]:
     )
 
 
+def _supports_dynamic_context_provider(runtime: Any | None) -> bool:
+    """探测 AgentRuntime 是否原生支持 dynamic_context_provider（支持即切换至工作区邻接动态注入）。"""
+    target = runtime if runtime is not None else AgentRuntime
+    try:
+        create_params = inspect.signature(target.create).parameters
+        restore_params = inspect.signature(target.restore).parameters
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return 'dynamic_context_provider' in create_params and 'dynamic_context_provider' in restore_params
+
+
 def _current_task_id(fallback: str | None = None) -> str:
     """读取当前执行中工具对应的 agent-core task_id，回退到调用方提供值或新 UUID。"""
     tid, _, _ = _current_runtime_task_meta()
@@ -114,7 +127,10 @@ class AssistantRuntimeService:
         self._injected_models = models
         self._models_factory = models_factory or build_default_models
         self._runtime_settings = runtime_settings
-        self._scheduler_settings = scheduler_settings or SchedulerSettings(heartbeat_interval_seconds=-1)
+        self._scheduler_settings = scheduler_settings or SchedulerSettings(
+            heartbeat_interval_seconds=-1,
+            heartbeat_message=ASSISTANT_HEARTBEAT_MESSAGE,
+        )
         self._finish_hooks = tuple(finish_hooks)
         self._upload_files = upload_files if upload_files is not None else UploadFileStore()
         self._mcp_client = mcp_client
@@ -136,7 +152,11 @@ class AssistantRuntimeService:
         self._ttl_seconds = ttl_seconds
         self._runtime_config = runtime_config or AssistantRuntimeSettings()
         self._file_registration = file_registration
-        self._context_loader = AssistantEmployeeContextLoader(employees) if employees is not None else None
+        self._context_loader = (
+            AssistantEmployeeContextLoader(employees, portraits=portrait_repository)
+            if employees is not None
+            else None
+        )
 
         self._runtime: AgentRuntime | None = None
         self._model_cleanups: list[Callable[[], Any]] = []
@@ -284,6 +304,9 @@ class AssistantRuntimeService:
                     effective_task_id = await self._resolve_ledger_task_id(assistant)
                 await self._delivery_service.flush(effective_task_id)
 
+        async def resolve_portrait_task_id() -> str:
+            return await self._resolve_ledger_task_id(assistant)
+
         custom_tools = build_assistant_tools(
             user=user,
             tree_id=assistant.tree_id,
@@ -302,6 +325,7 @@ class AssistantRuntimeService:
             file_visibility_service=self._file_visibility_service,
             file_note_repository=self._file_note_repository,
             portrait_repository=self._portrait_repository,
+            resolve_portrait_task_id=resolve_portrait_task_id,
             employee_directory=self._employees,
             recipient_exists=recipient_exists,
             record_assistant_delivery=record_assistant_delivery,
@@ -322,12 +346,38 @@ class AssistantRuntimeService:
         tools = await self._build_tools(assistant, user)
         role = build_assistant_role_prompt()
         prompt_options = build_assistant_prompt_options()
+        dynamic_kwargs: dict[str, Any] = {}
+        if self._context_loader is not None and _supports_dynamic_context_provider(runtime):
+            loader = self._context_loader
+            owner_userid = user.userid
+
+            async def _provide_dynamic_context() -> str:
+                return await loader.render_dynamic_context(owner_userid, include_platform_permissions=True)
+
+            dynamic_kwargs['dynamic_context_provider'] = _provide_dynamic_context
         async with self._lock:
             existing = self._agents.get(assistant.tree_id)
             if existing is not None:
                 return existing
             # 1B 到期提醒与空闲心跳统一由 AssistantSchedulerRunner.tick_user 按当前配置驱动；
-            # 不在树创建/恢复期传入 heartbeat，避免 -1 关闭报错、配置调整冲突及双重后台轮询。
+            # 若历史树在 runtime_session 中遗留了旧版 heartbeat 配置，恢复前先清理，避免双重调度与 StorageConflict。
+            if hasattr(storage, 'read') and hasattr(storage, 'atomic'):
+                policy_repo = TaskRepository(
+                    storage,
+                    owner='agent-core:trees',
+                    tree_id=assistant.tree_id,
+                    workspace_retention='latest',
+                )
+                policy = await policy_repo.storage.read(policy_repo.scope, 'runtime_session')
+                if policy is not None and isinstance(policy.value, dict) and 'heartbeat' in policy.value:
+                    cleaned_policy = {k: v for k, v in policy.value.items() if k != 'heartbeat'}
+                    try:
+                        await policy_repo.storage.atomic(
+                            policy_repo.scope,
+                            [Write('runtime_session', policy.version, cleaned_policy)],
+                        )
+                    except StorageConflict:
+                        pass
             try:
                 agent = await runtime.restore(
                     tree_id=assistant.tree_id,
@@ -338,6 +388,7 @@ class AssistantRuntimeService:
                     execution_mode='queue',
                     heartbeat=None,
                     prompt_options=prompt_options,
+                    **dynamic_kwargs,
                 )
             except KeyError:
                 agent = await runtime.create(
@@ -350,6 +401,7 @@ class AssistantRuntimeService:
                     workspace_retention='latest',
                     heartbeat=None,
                     prompt_options=prompt_options,
+                    **dynamic_kwargs,
                 )
             self._agents[assistant.tree_id] = agent
             return agent
@@ -361,19 +413,20 @@ class AssistantRuntimeService:
         source_assistant_id: str | None = None,
     ) -> str:
         sections: list[str] = []
-        if user.platform_permissions:
-            lines = ['### 平台访问等级']
-            for code, level in sorted(user.platform_permissions.items()):
-                lines.append(f'- {code}: 等级 {level}')
-            sections.append('\n'.join(lines))
-        if self._context_loader is not None:
-            try:
-                personal = await self._context_loader.load(user)
-                if personal is not None and personal.materials:
-                    for item in personal.materials:
-                        sections.append(f'### {item.title}\n{item.content}')
-            except Exception:
-                pass
+        uses_dynamic_provider = self._context_loader is not None and _supports_dynamic_context_provider(self._runtime)
+        if not uses_dynamic_provider:
+            if self._context_loader is not None:
+                rendered = await self._context_loader.render_dynamic_context(
+                    user,
+                    include_platform_permissions=True,
+                )
+                if rendered:
+                    sections.append(rendered)
+            elif user.platform_permissions:
+                lines = ['### 平台访问等级']
+                for code, level in sorted(user.platform_permissions.items()):
+                    lines.append(f'- {code}: 等级 {level}')
+                sections.append('\n'.join(lines))
         if source_assistant_id is not None:
             sections.append(
                 '来源助理标识：'
@@ -601,8 +654,12 @@ class AssistantRuntimeService:
         try:
             sched = await agent.scheduler(settings=self._scheduler_settings)
         except StorageConflict:
-            # 兼容升级前已在持久化 runtime_session 绑定旧心跳配置的树，复用其已有调度器。
-            sched = await agent.scheduler()
+            # 兼容外部会话已绑定其他调度器实例的场景，直接复用其内存调度器避免无参调用二次冲突。
+            existing_scheduler = getattr(getattr(agent, '_session', None), '_scheduler', None)
+            if existing_scheduler is not None:
+                sched = existing_scheduler
+            else:
+                sched = await agent.scheduler()
         return await sched.tick()
 
     async def try_tree_view(self, tree_id: str) -> TreeView | None:
@@ -745,10 +802,10 @@ class AssistantSchedulerRunner:
     @staticmethod
     def _log_tick_failure(error: Exception, *, userid: str | None = None) -> None:
         cause = error.__cause__ or error.__context__
-        reason = str(error)[:200] if isinstance(error, AgentCoreError) else '-'
+        reason = str(error)[:200] if isinstance(error, (AgentCoreError, StorageConflict)) else '-'
         cause_reason = (
             str(cause)[:200]
-            if isinstance(cause, (AgentCoreError, MLLMUnavailableError, MLLMRequestError))
+            if isinstance(cause, (AgentCoreError, StorageConflict, MLLMUnavailableError, MLLMRequestError))
             else '-'
         )
         logger.warning(

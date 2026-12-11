@@ -15,11 +15,11 @@
 | --- | --- | --- |
 | 运行模式（`execution_mode`） | `interruptible`（支持取消与改向） | `queue`（按用户树串行消费） |
 | 工作区保留（`workspace_retention`） | `per_node`（每节点独立快照，支持任意历史节点分叉） | `latest`（单份持续演进工作区） |
-| 角色提示词（`role`） | `build_exploration_role_prompt()`（知更/小知角色、公司背景与多平台协作） | `build_assistant_role_prompt()`（忠实条款、文件告知规则、公司背景、多平台协作与个人信息/画像规则） |
+| 角色提示词（`role`） | `build_exploration_role_prompt()`（知更/小知角色、公司背景、多平台协作与只读用户背景/三分区画像规则 `_EXPLORATION_USER_PORTRAIT_PROMPT`） | `build_assistant_role_prompt()`（忠实条款、文件告知规则、公司背景、多平台协作与三分区画像自包含/维护规则） |
 | 系统提示词选项（`prompt_options`） | `build_exploration_prompt_options()`（通过 `PromptOptions(output_guidance=...)` 将 `emit_progress` 主动中途反馈规则注入 `## 用户输出与任务收敛`） | `build_assistant_prompt_options()`（通过 `PromptOptions(output_guidance=...)` 将个人助理 `send_to_user` 与交付规则注入 `## 用户输出与任务收敛`） |
 | 周期进展提醒 | `build_exploration_guidance_factory(interval_seconds=60.0)`（`ProgressGuidance.factory`） | 不启用 |
-| 单轮附加上下文 | `build_exploration_supplemental(user)`（`### 平台访问等级`） | 用户身份、在职状态、平台等级、个人背景与来源消息元数据 |
-| 心跳与定时提醒 | 不启用 | `agent-core` 内置 `AgentScheduler`（1B：内置提醒工具 + 空转心跳原生 `_prune()` 裁剪） |
+| 单轮动态上下文 / 附加上下文 | 通过 `agent-core` `dynamic_context_provider` 紧邻工作区之后注入只读用户背景/三分区画像（中间件 `/api/user/info`，`ExplorationUserContextLoader`）与 `### 平台访问等级`，保持单份且不污染历史前缀缓存 | 通过 `agent-core` `dynamic_context_provider` 紧邻工作区之后注入员工档案、主用户三分区画像与 `### 平台访问等级`（仅旧版 `agent-core` 回退 `supplemental`）；来源消息元数据保留在任务正文与 `supplemental` |
+| 心跳与定时提醒 | 不启用 | `agent-core` 内置 `AgentScheduler`（1B：内置提醒工具、自定义 `ASSISTANT_HEARTBEAT_MESSAGE` 引导画像维护、原生 `_prune()` 裁剪与恢复前清理历史 `runtime_session.heartbeat`） |
 | 最终输出 | `agent-core` 内置 `finish_task` + `emit_progress` | 定制 `AssistantFinishTask`（在职门禁 + `AssistantMessageRenderingHook` 钉钉排版转换 + `on_final_deliver` 统一交付） |
 
 ---

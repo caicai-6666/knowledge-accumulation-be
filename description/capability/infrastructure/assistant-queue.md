@@ -22,7 +22,7 @@
 ### 2. 用户短消息合并与防膨胀
 
 - **合并触发**：仅 `enqueue_user_message` 设置 `merge_with_previous=True`；`enqueue_assistant_message` 设 `merge_with_previous=False` 且 `agent-core` 禁止跨 `source` 合并，保证跨助理消息不与用户消息混并。
-- **分隔与上下文去重**：使用纯 Markdown 分隔线 `\n\n---\n\n` 拼接各条消息正文（包含外部构造的来源头与单条附件标识）；`supplemental`（员工档案、平台访问等级）按片段保序去重，不因连续发消息而重复膨胀。
+- **分隔与上下文去重**：使用纯 Markdown 分隔线 `\n\n---\n\n` 拼接各条消息正文（包含外部构造的来源头与单条附件标识）；员工档案、主用户三分区画像与平台访问等级主要通过 `agent-core` `dynamic_context_provider` 紧邻工作区之后按轮动态注入（每轮单份，不进入历史持久化消息），仅当逐条任务附带额外 `supplemental` 片段（或回退旧版 `agent-core`）时按片段保序去重，不因连续发消息而重复膨胀。
 - **上限保护**：通过 `ASSISTANT_MERGE_MAX_MESSAGES`（默认 20）、`ASSISTANT_MERGE_MAX_BYTES`（默认 65536）、`ASSISTANT_MERGE_MAX_ATTACHMENTS`（默认 10）与 `ASSISTANT_MERGE_INTERVAL_SECONDS`（默认 30s 滑动间隔）限制单组合并规模；达到任一上限直接切分新任务，绝不越过前序待发消息向前合并。
 - **幂等去重**：`enqueue_user_message` 以 `record.request_id`、`enqueue_assistant_message` 以 `assistant-delivery:{id}` 作为 `external_id` 提交 `agent-core`，确定性参数冲突转换为 `AssistantEnqueueError(..., conflict=True)`，传输或存储结果不明时抛出 `uncertain=True` 以便原样幂等重试。
 

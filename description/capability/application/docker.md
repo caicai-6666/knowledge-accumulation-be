@@ -64,11 +64,11 @@ Docker/ASGI 默认不设置 `APP_PATH_PREFIX`，继续使用生产 API 路径和
 
 ## 跨仓库部署待办
 
-以下事项涉及相邻仓库，须在正式发布前由对应仓库同步完成（本仓库不直接修改外仓文件）：
+以下事项涉及相邻仓库，须在正式发布前由对应仓库核对上线窗口并完成环境准备（本仓库不直接修改线上运行环境或真实 `.env`）：
 
 1. **`knowledge-accumulation-deploy`**：
-   - 更新 `mysql/init/001-schema.sql`：纳入 `agent-core` 5 张核心表及 `exploration_trees` / `exploration_tree_files` / `assistant_tree_files`，移除已废弃的旧 `question_*` / `myvector_documents` / `assistant_workspaces` / `assistant_reminders` 表定义。
-   - 更新 `docker-compose.yaml` 与 `.env.example`：为 `knowledge-backend` 补充 `MCP_ENABLED`、`MCP_SERVER_URL`、`MCP_TIMEOUT_SECONDS` 环境变量映射，移除已清理的 `DEEPSEEK_*`、`AGENT_*`、`MEMORY_EMBEDDING_*`、`OFFICE_CONVERTER_EXECUTABLE`、`PDF_MAX_VISUAL_TOKENS_PER_PAGE` 变量。
+   - `mysql/init/001-schema.sql`、`docker-compose.yaml` 与 `.env.example` 已同步完成以下更新：纳入 `agent-core` 5 张核心表与 `exploration_trees` / `exploration_tree_files` / `assistant_tree_files`，移除已废弃旧表定义；为 `assistant_portraits` 增加 `section` 分区列与联合索引（附幂等迁移 `mysql/migrations/20261210-assistant-portrait-sections.sql`）；为 `knowledge-backend` 补充 `MCP_*` 及 `ASSISTANT_PORTRAIT_SYNC_*` 3 项环境变量映射。
+   - 已有生产库与部署机在上线新版本前，仍须按 `knowledge-accumulation-deploy/mysql/readme.md` 顺序执行幂等迁移脚本，并在部署机真实 `.env` 中补齐新增 `KNOWLEDGE_*` 配置项。
 2. **`knowledge-accumulation-mcp-server`**：
    - 官方 `mcp>=2.3.0` 默认开启 DNS rebinding 保护（仅放行 `127.0.0.1:*` / `localhost:*`），业务容器经 `http://host.docker.internal:22100/mcp` 直连会返回 `421 Invalid Host header`。容器化联调前需在 MCP Server 配置 `TransportSecuritySettings(allowed_hosts=[..., "host.docker.internal:*"])`（或对应容器服务名），或在同网段通过反向代理改写 `Host` 头。
 

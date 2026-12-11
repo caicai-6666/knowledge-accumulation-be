@@ -11,8 +11,9 @@
 | 能力 | 说明 |
 | --- | --- |
 | 用户与身份 | 钉钉登录、开发登录、中央会话验证、员工及管理员全表同步、头像与平台信息查询。 |
-| 探索问答 | 基于 `agent-core`（`interruptible` + `per_node`）实现问答树管理、主干推进与历史节点分叉、附件上传、任务注册、SSE 实时事件流、取消与公开历史恢复。 |
-| 个人助理 | 基于 `agent-core`（`queue` + `latest`）实现钉钉单聊接收、队列消费、员工背景、私有画像、助理间消息、钉钉日历、内置定时提醒与空闲心跳调度。 |
+| 探索问答 | 基于 `agent-core`（`interruptible` + `per_node`）实现问答树管理、主干推进与历史节点分叉、附件上传、任务注册、SSE 实时事件流、取消、公开历史恢复，以及中间件用户背景与三分区画像只读注入。 |
+| 个人助理 | 基于 `agent-core`（`queue` + `latest`）实现钉钉单聊接收、队列消费、员工背景、三分区私有画像及定时同步中间件、助理间消息、钉钉日历、内置定时提醒与自定义空闲心跳调度。 |
+| 用户反馈 | 提交问题反馈及截图留存（本地 SQLite + 附件目录），发布至中间件并后台消费更新后的处理结果，维护未读数与已读状态。 |
 | 通用 MCP 工具 | 通过官方 MCP Streamable HTTP 接入 `knowledge-accumulation-mcp-server`，提供当前时间、日期计算、网页搜索与正文读取、外部专家问答及多格式附件转 PDF。 |
 | 业务资料与检索 | 注册中心文件查询及授权阅读、本地/远程 PDF 逐页查看、`agent-core` 祖先记忆召回与文件备忘。 |
 | 平台协作 | 通过中间件 A2A 队列广播问题、接收反馈和继续交流，可按配置启用。 |
@@ -50,14 +51,14 @@ fi
 
 | 配置 | 用途与要求 |
 | --- | --- |
-| `MIDDLEWARE_BASE_URL`、`MIDDLEWARE_SECRET` | 中间件地址及本平台密钥；平台代码固定为 `knowledge-accumulation`。登录、平台目录和助理队列依赖该会话。 |
+| `MIDDLEWARE_BASE_URL`、`MIDDLEWARE_SECRET` | 中间件地址及本平台密钥；平台代码固定为 `knowledge-accumulation`。登录、平台目录、主用户画像同步与用户反馈依赖该会话。 |
 | `APP_ENV`、`AUTH_DEVELOPER_ACCESS_TOKEN` | 本地登录使用 `development` 和非空固定登录凭据；该凭据用于换取中央用户 token。 |
 | `MYSQL_HOST`、`MYSQL_PORT`、`MYSQL_DATABASE`、`MYSQL_USER`、`MYSQL_PASSWORD` | 配置已初始化的 MySQL 8 数据库（含 `agent-core` 5 表与本项目业务表），人员数据须与 registry 使用同一权威源。 |
 | `MCP_ENABLED`、`MCP_SERVER_URL` | 外部 `knowledge-accumulation-mcp-server` 的 Streamable HTTP 地址（默认 `http://127.0.0.1:22100/mcp`）；探索与助理的通用工具及附件转 PDF 均依赖该服务。 |
 | `VLLM_MLLM_BASE_URL`、`VLLM_MLLM_MODEL` | 主模型地址与实际服务模型名；按服务配置 API key 和工具格式模板。 |
 | `VLLM_EMBEDDING_BASE_URL` | 向量模型地址；供 `agent-core` 记忆向量检索及注册中心文件摘要检索使用，留空时禁用向量路径。 |
 | `REGISTRY_BASE_URL`、`FILE_SOURCE_MYSQL_*` | 注册中心原件服务与文件检索数据源，按需配置。 |
-| `ASSISTANT_ENABLED`、`PLATFORM_A2A_ENABLED` | 默认均为 `false`，完成对应依赖与建表后再开启。 |
+| `ASSISTANT_ENABLED`、`ASSISTANT_PORTRAIT_SYNC_ENABLED`、`PLATFORM_A2A_ENABLED` | 默认均为 `false`，完成对应依赖与建表后再按需开启。 |
 
 主模型服务需支持原生工具调用和 `/tokenize`；模型名、上下文容量和工具模板需与实际服务一致，见[模型配置](description/capability/infrastructure/vllm-models.md)。仅启动身份接口且关闭助理时，主模型地址可暂留空。
 
@@ -93,7 +94,7 @@ OpenAPI 可访问仅说明 Web 入口正常；登录、数据库、MCP 与模型
 
 ## 启用钉钉个人助理
 
-准备中间件队列、MCP Server、已初始化的 `agent-core` 核心表与助理业务表及可用模型服务后，配置 `DINGTALK_CORP_ID`、`DINGTALK_APP_KEY`、`DINGTALK_APP_SECRET` 和 `DINGTALK_ROBOT_CODE`，并设置 `ASSISTANT_ENABLED=true`。应用会同时装配 Stream 入站、任务消费、可靠交付以及基于 `agent-core` 的定时提醒与空闲心跳调度。生产登录另需设置 `APP_ENV=production`。
+准备中间件会话、MCP Server、已初始化的 `agent-core` 核心表与助理业务表（含 `assistant_portraits.section` 分区列）及可用模型服务后，配置 `DINGTALK_CORP_ID`、`DINGTALK_APP_KEY`、`DINGTALK_APP_SECRET` 和 `DINGTALK_ROBOT_CODE`，并设置 `ASSISTANT_ENABLED=true`。应用会同时装配 Stream 入站、任务消费、可靠交付以及基于 `agent-core` 的定时提醒与空闲心跳调度。生产登录另需设置 `APP_ENV=production`。
 
 钉钉后台需完成机器人发布、可见范围及权限配置，具体步骤见[机器人接入](description/capability/infrastructure/dingtalk-robot.md)。最终正文转换使用同一 MLLM 服务，默认开启 `medium` 原生推理（`ASSISTANT_RENDERING_THINKING_EFFORT=medium`），通过提示生成 JSON 并由本地 Pydantic 严格校验；转换失败时不会发送原文，由主模型按失败回执继续处理。
 

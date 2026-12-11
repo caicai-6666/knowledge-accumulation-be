@@ -108,6 +108,16 @@ python -m pip check
 
 核对覆盖正常状态码、字段与认证位置，并阅读既有适配层的 401 令牌失效、409 冲突、网络结果不确定和同键重试逻辑。A2A 的关联、落盘后确认及响应缓冲继续见[A2A 专题](../../architecture/workflow/question-answering/platform-a2a.md)。
 
+### 后续接口演进
+
+随着个人助理原生队列迁移、三分区画像同步与用户反馈通道落地，[HTTP 适配](../../../app/infrastructure/middleware.py) 中的实际接口清单已作如下调整：
+
+- **新增用户画像与背景接口（2 项）**：
+  - `POST /middleware-service/api/user/portraits/full-table`（`replace_user_portraits`）：供 `AssistantPortraitSyncService` 按平台会话定时全表推送主用户三分区画像（见[员工个人信息与助理私有画像](../../architecture/workflow/question-answering/assistant-personal-context.md)）。
+  - `POST /middleware-service/api/user/info`（`get_user_basic_info`）：供探索模式 `ExplorationUserContextLoader` 按当前登录 `userid` 只读获取基础资料与三分区画像（见[探索会话契约](../../architecture/workflow/question-answering/exploration-session.md)）。
+- **新增用户反馈通道接口（4 项）**：`GET /middleware-service/api/feedbacks/channel-status`（`get_feedback_channel_status`）、`POST /middleware-service/api/feedbacks/publish`（`publish_feedback`）、`POST /middleware-service/api/feedback-results/pull`（`pull_feedback_result`）与 `POST /middleware-service/api/feedback-results/ack`（`ack_feedback_result`）。
+- **已下线旧助理队列接口（5 项）**：原 `/api/assistant/tasks/*` 与 `/api/resource/assistant-tasks/{file_id}` 已随个人助理原生持久化队列迁移从本项目移除，见[助理消息队列接入](assistant-queue.md)。
+
 新增[源码契约交叉测试](../../../tests/test_middleware_source_contract.py)：本项目真实 HTTP 客户端发出的请求，经隔离进程进入中间件真实 FastAPI 路由，保留请求校验、认证依赖、表单解析和响应序列化；平台会话解析及业务存储使用替身，附件使用内存字节，不启动应用生命周期、不读取真实配置、不登录共享平台、不写入 `data/`。3 项测试覆盖 22 次请求，包含离线登录查询、JSON/附件表单、空队列、A2A 不受理、广播、续聊和单聊反馈续租。
 
 测试要求相邻中间件源码及同级 `middleware-service` Conda 环境；不存在时明确跳过。执行 `python -m unittest tests.test_middleware_source_contract`。该验证可发现路由或序列化契约漂移，但不能代替实际部署版本、Redis 原子操作、数据库迁移和真实子平台收发的联调。

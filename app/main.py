@@ -25,6 +25,7 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError, ResponseValidationError
 from fastapi.responses import JSONResponse
 
+from app.agent.assistant import ASSISTANT_HEARTBEAT_MESSAGE
 from app.agent.assistant.message_rendering import DingTalkMessageRenderer
 from app.agent.assistant.message_rendering.hook import AssistantMessageRenderingHook
 from app.auth.developer import DeveloperAuthentication
@@ -43,6 +44,7 @@ from app.config.middleware import MiddlewareSettings, load_middleware_settings
 from app.config.middleware_user import MiddlewareUserSyncSettings, load_middleware_user_sync_settings
 from app.config.mllm import load_mllm_settings
 from app.config.platform_a2a import PlatformA2ASettings, load_platform_a2a_settings
+from app.config.portrait_sync import PortraitSyncSettings, load_portrait_sync_settings
 from app.config.registry_file import load_registry_file_settings
 from app.infrastructure.avatar import AvatarStore
 from app.infrastructure.dingtalk import DingTalkClient
@@ -56,6 +58,7 @@ from app.infrastructure.platform_a2a import PlatformA2AClient
 from app.infrastructure.registry_file import RegistryFileClient
 from app.infrastructure.upload_file import UploadFileStore
 from app.repository.assistant_file_note import AssistantFileNoteRepository
+from app.repository.assistant_portrait import AssistantPortraitRepository
 from app.repository.assistant_runtime import MySQLAssistantRepository
 from app.repository.employee import MySQLEmployeeRepository
 from app.repository.exploration_tree import ExplorationTreeRepository
@@ -72,6 +75,7 @@ from app.router.platform import router as platform_router
 from app.router.resource import router as resource_router
 from app.service.assistant_delivery import AssistantDeliveryService
 from app.service.assistant_file_delivery import AssistantFileDeliveryService
+from app.service.assistant_portrait_sync import AssistantPortraitSyncService
 from app.service.assistant_runtime import AssistantRuntimeService, AssistantSchedulerRunner
 from app.service.auth import AuthService
 from app.service.calendar import CalendarService
@@ -82,6 +86,7 @@ from app.service.exploration_attachment import prepare_uploads_async
 from app.service.exploration_runtime import ExplorationRuntimeService
 from app.service.exploration_tree import ExplorationTreeService
 from app.service.exploration_turn import ExplorationTurnService
+from app.service.exploration_user_context import ExplorationUserContextLoader
 from app.service.feedback import FeedbackService
 from app.service.feedback_result_consumer import FeedbackResultConsumer
 from app.service.file_retrieval import FileRetrievalService
@@ -127,6 +132,7 @@ def create_app(
     feedback_settings: FeedbackSettings | None = None,
     feedback_store: SQLiteFeedbackStore | None = None,
     feedback_client: MiddlewareClient | None = None,
+    portrait_sync_settings: PortraitSyncSettings | None = None,
 ) -> FastAPI:
     # 钉钉旧接口在 URL 查询参数中携带应用 token；关闭默认明细日志，防止凭据进入日志。
     for logger_name in ('httpx', 'httpcore', 'uvicorn.access'):
@@ -148,11 +154,18 @@ def create_app(
             if platform_a2a_settings is not None
             else load_platform_a2a_settings()
         )
+        portrait_sync = (
+            portrait_sync_settings
+            if portrait_sync_settings is not None
+            else load_portrait_sync_settings()
+        )
 
         if assistant_settings.enabled and not middleware.enabled:
             raise ValueError('启用助理消费者需要配置本平台中间件会话')
         if a2a_settings.enabled and not middleware.enabled:
             raise ValueError('启用平台 A2A 需要本平台中间件会话')
+        if portrait_sync.enabled and not middleware.enabled:
+            raise ValueError('启用主用户画像定时同步需要配置本平台中间件会话')
         robot_settings = None
         assistant_mllm = None
         if assistant_settings.enabled:
@@ -268,6 +281,7 @@ def create_app(
             application.state.assistant_robot_stream = None
             application.state.feedback_service = None
             application.state.feedback_result_consumer = None
+            application.state.assistant_portrait_sync = None
 
             await service.start()
             if middleware.enabled:
@@ -359,11 +373,17 @@ def create_app(
                 )
                 registry_access = RegistryFileAccessService(file_retrieval)
                 application.state.registry_file_access = registry_access
+                exploration_user_context = ExplorationUserContextLoader(
+                    service,
+                    client,
+                    timeout_seconds=auth.middleware_timeout_seconds,
+                )
                 runtime.bind_platform_services(
                     platform_directory_service=directory,
                     registry_file_access=registry_access,
                     platform_a2a_service=application.state.platform_a2a_service,
                     enable_a2a=a2a_settings.enabled,
+                    user_context_loader=exploration_user_context,
                 )
 
                 onboarding = None
@@ -399,6 +419,7 @@ def create_app(
                 stack.push_async_callback(registration.close)
                 await registration.start()
 
+                assistant_repository: MySQLAssistantRepository | None = None
                 if assistant_settings.enabled:
                     assert robot_settings is not None
                     robot = assistant_robot_client or DingTalkRobotClient(robot_settings)
@@ -434,6 +455,7 @@ def create_app(
 
                     scheduler_settings = SchedulerSettings(
                         heartbeat_interval_seconds=assistant_settings.heartbeat_interval_seconds,
+                        heartbeat_message=ASSISTANT_HEARTBEAT_MESSAGE,
                         poll_seconds=assistant_settings.heartbeat_poll_seconds,
                     )
                     assistant_runtime = AssistantRuntimeService(
@@ -512,6 +534,24 @@ def create_app(
                     application.state.assistant_robot_stream = stream
                     stack.push_async_callback(stream.close)
                     await stream.start()
+
+                if portrait_sync.enabled:
+                    sync_portraits_repo = (
+                        assistant_repository.portraits
+                        if assistant_repository is not None
+                        else AssistantPortraitRepository(db_base)
+                    )
+                    if assistant_repository is None:
+                        await sync_portraits_repo.validate_schema()
+                    portrait_sync_service = AssistantPortraitSyncService(
+                        portrait_sync,
+                        sync_portraits_repo,
+                        service,
+                        client,
+                    )
+                    application.state.assistant_portrait_sync = portrait_sync_service
+                    stack.push_async_callback(portrait_sync_service.close)
+                    await portrait_sync_service.start()
 
             stack.push_async_callback(turns.close)
             await turns.start()

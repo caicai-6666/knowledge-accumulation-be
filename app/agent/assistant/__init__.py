@@ -7,9 +7,11 @@ from .factory import (
     build_assistant_role_prompt,
     build_assistant_tools,
 )
+from .prompt import ASSISTANT_HEARTBEAT_MESSAGE
 
 __all__ = [
     'ASSISTANT_BUILTIN_TOOLS',
+    'ASSISTANT_HEARTBEAT_MESSAGE',
     'ASSISTANT_OUTPUT_GUIDANCE',
     'AssistantContext',
     'ContextMaterial',

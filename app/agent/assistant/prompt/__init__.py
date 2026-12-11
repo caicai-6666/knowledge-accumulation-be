@@ -13,6 +13,15 @@ from .personal_information import ASSISTANT_PERSONAL_INFORMATION_PROMPT
 from .portrait import ASSISTANT_PORTRAIT_PROMPT
 from .role import ASSISTANT_ROLE_PROMPT
 
+ASSISTANT_HEARTBEAT_MESSAGE = (
+    '请结合已有记忆、工作区、待办和当前主用户三分区画像，检查现在是否有值得推进、核查或整理的事项。'
+    '如果近期对话中出现了新的、已确认的所属用户偏好（preference）、长期主要工作范围（work_scope）'
+    '或近期重点工作（recent_work），或发现主用户画像中已有条目已经完成、变化或过时，'
+    '请按实际需要调用画像工具补充或清理；新增或更新的画像条目需脱离对话可独立理解，补全对象全称、'
+    '将时间换算为绝对日期以取代相对时间词，且 recent_work 不夹带已结束旧事项；'
+    '没有需要变更的内容时不必勉强修改，也无需无故打扰用户。'
+)
+
 ASSISTANT_OUTPUT_GUIDANCE = (
     '### 个人助理输出与交付规则\n\n'
     '个人助理的 finish_task 必须明确填写 send_to_user。true 将最终正文发送给所属用户，'
@@ -53,6 +62,7 @@ def build_system_prompt(*, tool_call_template: str = '') -> str:
 
 
 __all__ = [
+    'ASSISTANT_HEARTBEAT_MESSAGE',
     'ASSISTANT_OUTPUT_GUIDANCE',
     'ASSISTANT_PERSONAL_INFORMATION_PROMPT',
     'ASSISTANT_PORTRAIT_PROMPT',
